@@ -20,7 +20,7 @@ if [[ ${1:-} == "--universal" ]]; then
     swift build -c release "${other[@]}"
     other_bin="$(swift build -c release "${other[@]}" --show-bin-path)"
     lipo -create "$bin/Meter" "$other_bin/Meter" -output "$bundle/Contents/MacOS/Meter"
-    lipo -verify_arch arm64 x86_64 "$bundle/Contents/MacOS/Meter"
+    lipo "$bundle/Contents/MacOS/Meter" -verify_arch arm64 x86_64
 else
     cp "$bin/Meter" "$bundle/Contents/MacOS/Meter"
 fi
