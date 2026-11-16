@@ -218,3 +218,26 @@ enum QuotaSource {
         }
     }
 }
+
+extension QuotaSnapshot {
+    func tightestWindow(at now: Date) -> QuotaWindow? {
+        windows.filter { ($0.reset ?? .distantFuture) > now }
+            .max { $0.usedPercent < $1.usedPercent }
+    }
+
+    func recentUsage(for window: QuotaWindow, history: [QuotaSnapshot]) -> (points: Int, minutes: Int)? {
+        guard let reset = window.reset, reset > captured else { return nil }
+        for sample in history {
+            let age = captured.timeIntervalSince(sample.captured)
+            guard (15 * 60...60 * 60).contains(age),
+                  let earlier = sample.windows.first(where: {
+                      $0.title == window.title && $0.windowDurationMins == window.windowDurationMins &&
+                          $0.resetsAt == window.resetsAt
+                  }) else { continue }
+            let change = Int((window.usedPercent - earlier.usedPercent).rounded())
+            guard change > 0 else { return nil }
+            return (change, Int((age / 60).rounded()))
+        }
+        return nil
+    }
+}

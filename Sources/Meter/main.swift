@@ -65,6 +65,14 @@ final class MeterState: ObservableObject {
     @Published var refreshing = false
     @Published var managing = false
     @Published var widgetSettings = false
+    @Published var arrangingProviders = false
+    @Published private(set) var pillIDs: [String] = [] {
+        didSet { UserDefaults.standard.set(pillIDs, forKey: "meter.pillProviders") }
+    }
+
+    var pillProviders: [Provider] {
+        pillIDs.prefix(4).compactMap { id in providers.first { $0.id == id } }
+    }
     @Published var overviewContentHeight: CGFloat = 0
     static let collapseDelayRange = 1...600
     @Published var collapseDelay = UserDefaults.standard.object(forKey: "meter.collapseDelay")
@@ -102,12 +110,53 @@ final class MeterState: ObservableObject {
         }
     }
 
+    init() {
+        let saved = UserDefaults.standard.stringArray(forKey: "meter.pillProviders")
+        let requested = saved ?? Array(providers.prefix(4)).map(\.id)
+        var seen = Set<String>()
+        pillIDs = Array(requested.filter { id in
+            providers.contains { $0.id == id } && seen.insert(id).inserted
+        }.prefix(4))
+        if saved != pillIDs {
+            UserDefaults.standard.set(pillIDs, forKey: "meter.pillProviders")
+        }
+    }
+
     func toggle(_ provider: Provider) {
         if providers.contains(provider) {
             providers.removeAll { $0 == provider }
+            pillIDs.removeAll { $0 == provider.id }
         } else {
             providers.append(provider)
+            if pillIDs.count < 4 { pillIDs.append(provider.id) }
         }
+    }
+
+    func togglePill(_ provider: Provider) {
+        if pillIDs.contains(provider.id) {
+            pillIDs.removeAll { $0 == provider.id }
+        } else if pillIDs.count < 4, providers.contains(provider) {
+            pillIDs.append(provider.id)
+        }
+    }
+
+    func move(_ provider: Provider, by offset: Int, inPill: Bool) {
+        let order = inPill ? pillProviders : providers
+        guard let index = order.firstIndex(of: provider), order.indices.contains(index + offset) else { return }
+        if inPill {
+            pillIDs.swapAt(index, index + offset)
+        } else {
+            providers.swapAt(index, index + offset)
+        }
+    }
+
+    func lastReading(_ provider: Provider) -> QuotaSnapshot? {
+        snapshots[provider] ?? history[provider.id]?.last
+    }
+
+    func isStale(_ provider: Provider, snapshot: QuotaSnapshot) -> Bool {
+        let maximumAge: TimeInterval = provider == .grokBot ? 30 * 60 : 15 * 60
+        return snapshots[provider] == nil || now.timeIntervalSince(snapshot.captured) >= maximumAge
     }
 
     func loadLocalSnapshots() {
@@ -207,6 +256,7 @@ private struct OverviewHeight: PreferenceKey {
 struct Island: View {
     @ObservedObject var state: MeterState
     var resize: () -> Void
+    var checkForUpdates: () -> Void = {}
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private let localClock = Timer.publish(every: 5, tolerance: 1, on: .main, in: .common).autoconnect()
@@ -222,7 +272,7 @@ struct Island: View {
     var body: some View {
         Group {
             if state.expanded {
-                expanded.transition(.opacity)
+                expanded.transition(.opacity.combined(with: .scale(scale: reduceMotion ? 1 : 0.98)))
             } else {
                 Button {
                     state.expanded = true
@@ -230,7 +280,7 @@ struct Island: View {
                     let layout = state.verticalPill ? AnyLayout(VStackLayout(spacing: 8))
                                                     : AnyLayout(HStackLayout(spacing: 16))
                     layout {
-                        ForEach(Array(state.providers.prefix(4).enumerated()), id: \.element.id) { index, provider in
+                        ForEach(Array(state.pillProviders.enumerated()), id: \.element.id) { index, provider in
                             if index > 0 {
                                 Rectangle().fill(theme.line)
                                     .frame(width: state.verticalPill ? 23 : 1,
@@ -238,7 +288,7 @@ struct Island: View {
                             }
                             badge(provider)
                         }
-                        if state.providers.isEmpty {
+                        if state.pillProviders.isEmpty {
                             Image(systemName: "gauge.with.dots.needle.50percent")
                         }
                     }
@@ -246,6 +296,7 @@ struct Island: View {
                     .contentShape(Rectangle())
                 }
                 .accessibilityLabel("Show AI usage")
+                .buttonStyle(UsagePressStyle())
                 .transition(.opacity)
             }
         }
@@ -272,6 +323,8 @@ struct Island: View {
         .onChange(of: state.orientation) { _ in resize() }
         .onChange(of: state.displayID) { _ in resize() }
         .onChange(of: state.providers) { _ in resize() }
+        .onChange(of: state.pillIDs) { _ in resize() }
+        .onChange(of: state.arrangingProviders) { _ in resize() }
         .onChange(of: state.overviewContentHeight) { _ in resize() }
     }
 
@@ -292,29 +345,46 @@ struct Island: View {
     }
 
     private func badge(_ provider: Provider) -> some View {
-        let active = state.snapshots[provider]?.windows.first {
-            $0.label == nil && ($0.reset ?? .distantFuture) > state.now
-        } ?? state.snapshots[provider]?.windows.first { ($0.reset ?? .distantFuture) > state.now }
-        let percent = active.map { 100 - $0.percent }
+        let snapshot = state.lastReading(provider)
+        let stale = snapshot.map { state.isStale(provider, snapshot: $0) } ?? false
+        let tightest = snapshot?.tightestWindow(at: state.now)
+        let percent = stale ? nil : tightest.map { 100 - $0.percent }
+        let description: String
+        if let percent, let tightest {
+            let reset = tightest.reset.map { " · Resets " + $0.formatted(date: .abbreviated, time: .shortened) } ?? ""
+            description = "\(tightest.title) · \(percent)% left" + reset
+        } else if stale {
+            description = "Stale reading"
+        } else if snapshot != nil {
+            description = "Awaiting refresh"
+        } else {
+            description = emptyStatus(provider)
+        }
         let layout = state.verticalPill ? AnyLayout(VStackLayout(spacing: 2))
-                                        : AnyLayout(HStackLayout(spacing: 5))
+                                        : AnyLayout(HStackLayout(spacing: 4))
         return layout {
-            logo(provider, size: 17)
-            Text(percent.map { "\($0)%" } ?? "—")
-                .monospacedDigit()
+            ZStack {
+                QuotaRing(remaining: percent, tint: quotaTint(provider, remaining: percent),
+                          track: theme.line, lineWidth: 1.7)
+                logo(provider, size: 14)
+            }
+            .frame(width: 22, height: 22)
+            QuotaNumber(value: percent)
+                .foregroundStyle(percent == nil ? theme.muted : theme.ink)
         }
         .font(.system(size: 13, weight: .semibold))
-        .accessibilityLabel(provider.name)
-        .accessibilityValue(percent.map { "\($0) percent left" } ?? "No reading")
+        .help("\(provider.name) · \(description)")
         .accessibilityElement(children: .ignore)
+        .accessibilityLabel(provider.name)
+        .accessibilityValue(description)
     }
 
     private var expanded: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 6) {
-                Text(state.widgetSettings ? "Widget settings" :
+                Text(state.arrangingProviders ? "Provider layout" : state.widgetSettings ? "Widget settings" :
                      (state.managing ? "Providers" : (state.detail.map(\.name) ?? "AI usage")))
-                    .font(.system(size: 15, weight: .bold))
+                    .font(.system(size: 17, weight: .bold, design: .rounded))
                     .accessibilityAddTraits(.isHeader)
                 Spacer()
                 if state.detail == nil && !state.managing && !state.widgetSettings {
@@ -333,7 +403,8 @@ struct Island: View {
                 let goBack = state.widgetSettings || state.managing || state.detail != nil
                 toolbarButton(goBack ? "chevron.left" : "chevron.up",
                               label: goBack ? "Back" : "Collapse") {
-                    if state.widgetSettings { state.widgetSettings = false }
+                    if state.arrangingProviders { state.arrangingProviders = false }
+                    else if state.widgetSettings { state.widgetSettings = false }
                     else if state.managing { state.managing = false; state.refresh() }
                     else if state.detail != nil { state.detail = nil }
                     else { state.expanded = false }
@@ -342,7 +413,9 @@ struct Island: View {
             .padding(.horizontal, 4)
 
             Group {
-                if state.widgetSettings {
+                if state.arrangingProviders {
+                    providerLayout
+                } else if state.widgetSettings {
                     widgetPreferences
                 } else if state.managing {
                     providerSettings
@@ -422,10 +495,73 @@ struct Island: View {
             }
 
             Toggle("Always on top", isOn: $state.pinned)
+            Button("Check for Updates…", action: checkForUpdates)
+                .foregroundStyle(theme.accent)
+            Button {
+                state.arrangingProviders = true
+            } label: {
+                HStack {
+                    Text("Provider layout")
+                    Spacer()
+                    Image(systemName: "chevron.right")
+                }
+                .padding(7)
+                .background(theme.control, in: RoundedRectangle(cornerRadius: 7))
+            }
         }
         .font(.system(size: 12))
         .padding(10)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+    }
+
+    private var providerLayout: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 12) {
+                detailSection("Pill · \(state.pillProviders.count) of 4") {
+                    if state.pillProviders.isEmpty {
+                        Text("Choose providers below.").foregroundStyle(theme.muted)
+                    }
+                    ForEach(Array(state.pillProviders.enumerated()), id: \.element.id) { index, provider in
+                        HStack(spacing: 6) {
+                            logo(provider, size: 18)
+                            Text(provider.name)
+                            Spacer()
+                            orderControls(provider, index: index, count: state.pillProviders.count, inPill: true)
+                        }
+                    }
+                }
+                detailSection("Cards") {
+                    ForEach(Array(state.providers.enumerated()), id: \.element.id) { index, provider in
+                        let pinned = state.pillIDs.contains(provider.id)
+                        HStack(spacing: 6) {
+                            logo(provider, size: 18)
+                            Text(provider.name)
+                            Spacer()
+                            toolbarButton(pinned ? "pin.fill" : "pin",
+                                          label: pinned ? "Remove \(provider.name) from pill" : "Show \(provider.name) in pill",
+                                          active: pinned) { state.togglePill(provider) }
+                                .disabled(!pinned && state.pillProviders.count >= 4)
+                            orderControls(provider, index: index, count: state.providers.count, inPill: false)
+                        }
+                    }
+                }
+            }
+            .padding(3)
+        }
+        .font(.system(size: 12))
+    }
+
+    private func orderControls(_ provider: Provider, index: Int, count: Int, inPill: Bool) -> some View {
+        HStack(spacing: 4) {
+            toolbarButton("chevron.up", label: "Move \(provider.name) earlier") {
+                state.move(provider, by: -1, inPill: inPill)
+            }
+            .disabled(index == 0)
+            toolbarButton("chevron.down", label: "Move \(provider.name) later") {
+                state.move(provider, by: 1, inPill: inPill)
+            }
+            .disabled(index + 1 >= count)
+        }
     }
 
     private var providerSettings: some View {
@@ -461,12 +597,19 @@ struct Island: View {
     private func toolbarButton(_ symbol: String, label: String, active: Bool = false,
                                action: @escaping () -> Void) -> some View {
         Button(action: action) {
-            Image(systemName: symbol)
+            Group {
+                if symbol == "arrow.clockwise" {
+                    RefreshGlyph(active: state.refreshing)
+                } else {
+                    Image(systemName: symbol)
+                }
+            }
                 .font(.system(size: 11, weight: .semibold))
                 .foregroundStyle(active ? theme.accent : theme.ink)
                 .frame(width: 26, height: 24)
-                .background(active ? theme.border : theme.control, in: RoundedRectangle(cornerRadius: 7))
+                .background(active ? theme.border : theme.control, in: RoundedRectangle(cornerRadius: 8))
         }
+        .buttonStyle(UsagePressStyle())
         .help(label)
         .accessibilityLabel(label)
     }
@@ -476,23 +619,26 @@ struct Island: View {
             state.detail = provider
             state.alertPermissionDenied = false
         } label: {
-            if let snapshot = state.snapshots[provider] {
+            if let snapshot = state.lastReading(provider), !state.isStale(provider, snapshot: snapshot) {
                 liveCard(provider, snapshot: snapshot, navigable: true)
             } else {
                 VStack(alignment: .leading, spacing: 6) {
                     providerHeader(provider, plan: nil, navigable: true)
-                    Text(emptyStatus(provider)).font(.system(size: 10)).foregroundStyle(theme.muted)
+                    Text(state.lastReading(provider) == nil ? emptyStatus(provider) : "Stale reading · Open for last value")
+                        .font(.system(size: 10)).foregroundStyle(theme.muted)
                 }
                 .padding(10)
-                .background(theme.control, in: RoundedRectangle(cornerRadius: 9))
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(cardSurface(provider))
             }
         }
+        .buttonStyle(UsagePressStyle())
     }
 
     private func providerHeader(_ provider: Provider, plan: String?, navigable: Bool) -> some View {
         HStack(spacing: 7) {
-            logo(provider, size: 19)
-            Text(provider.name).font(.system(size: 13, weight: .semibold))
+            logo(provider, size: 22)
+            Text(provider.name).font(.system(size: 14, weight: .semibold))
             Spacer()
             if let plan, !plan.isEmpty {
                 Text(plan).font(.system(size: 10)).foregroundStyle(theme.muted)
@@ -501,45 +647,132 @@ struct Island: View {
         }
     }
 
-    private func liveCard(_ provider: Provider, snapshot: QuotaSnapshot, navigable: Bool = false) -> some View {
-        VStack(alignment: .leading, spacing: 5) {
-            if navigable { providerHeader(provider, plan: snapshot.plan, navigable: true) }
-            ForEach(Array(snapshot.windows.enumerated()), id: \.offset) { _, window in
-                let expired = (window.reset ?? .distantFuture) <= state.now
-                HStack {
-                    Text(window.title)
-                    Spacer()
-                    if let reset = window.reset, !expired {
-                        HStack(spacing: 3) {
-                            Image(systemName: "clock.arrow.circlepath").accessibilityHidden(true)
-                            Text(reset, style: .relative)
-                        }
-                        .foregroundStyle(theme.muted)
-                        .accessibilityElement(children: .combine)
-                        .accessibilityHint("Time until reset")
-                    }
-                    Text(expired ? "Awaiting update" : "\(100 - window.percent)% left")
-                        .monospacedDigit()
-                        .foregroundStyle(provider.tint(dark: theme.isDark))
-                }
-                GeometryReader { geometry in
-                    Capsule().fill(theme.line)
-                        .overlay(alignment: .leading) {
-                            if !expired {
-                                Capsule().fill(provider.tint(dark: theme.isDark))
-                                    .frame(width: geometry.size.width * CGFloat(100 - window.percent) / 100)
-                            }
-                        }
-                }
-                .frame(height: 4)
-                .accessibilityHidden(true)
+    private func quotaTint(_ provider: Provider, remaining: Int?) -> Color {
+        if let remaining, remaining <= 10 {
+            return theme.isDark ? Color(red: 1, green: 0.58, blue: 0.62)
+                                : Color(red: 0.64, green: 0.16, blue: 0.24)
+        }
+        return provider.tint(dark: theme.isDark)
+    }
+
+    private func cardSurface(_ provider: Provider) -> some View {
+        let shape = RoundedRectangle(cornerRadius: 15)
+        return shape.fill(theme.control)
+            .overlay {
+                shape.fill(LinearGradient(
+                    colors: [provider.tint(dark: theme.isDark).opacity(theme.isDark ? 0.14 : 0.08), .clear],
+                    startPoint: .topLeading, endPoint: .bottomTrailing
+                ))
             }
+            .overlay { shape.strokeBorder(theme.border.opacity(0.6)) }
+    }
+
+    private func liveCard(_ provider: Provider, snapshot: QuotaSnapshot, navigable: Bool = false) -> some View {
+        let stale = state.isStale(provider, snapshot: snapshot)
+        let primary = stale ? nil : snapshot.tightestWindow(at: state.now)
+        return VStack(alignment: .leading, spacing: 9) {
+            if navigable {
+                providerHeader(provider, plan: snapshot.plan, navigable: true)
+                if let primary {
+                    quotaHero(provider, window: primary)
+                        .transition(.opacity)
+                }
+            }
+
+            ForEach(Array(snapshot.windows.enumerated()), id: \.offset) { _, window in
+                if !navigable || window.title != primary?.title || window.resetsAt != primary?.resetsAt {
+                    quotaRow(provider, window: window, stale: stale, showLastValue: !navigable)
+                }
+                if !navigable, !stale, (window.reset ?? .distantFuture) > state.now,
+                   let usage = snapshot.recentUsage(for: window, history: state.history[provider.id] ?? []) {
+                    Text("\(usage.points) percentage points used in \(usage.minutes) min")
+                        .foregroundStyle(theme.muted)
+                }
+            }
+
             Text("Updated \(snapshot.captured, style: .relative) ago")
+                .font(.system(size: 10))
                 .foregroundStyle(theme.muted)
         }
+        .font(.system(size: 11))
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(cardSurface(provider))
+    }
+
+    private func quotaHero(_ provider: Provider, window: QuotaWindow) -> some View {
+        let remaining = 100 - window.percent
+        return HStack(spacing: 14) {
+            ZStack {
+                QuotaRing(remaining: remaining, tint: quotaTint(provider, remaining: remaining),
+                          track: theme.line, lineWidth: 4)
+                QuotaNumber(value: remaining)
+                    .font(.system(size: 18, weight: .semibold, design: .rounded))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.72)
+                    .padding(7)
+            }
+            .frame(width: 61, height: 61)
+            .accessibilityLabel("\(remaining) percent left")
+
+            VStack(alignment: .leading, spacing: 4) {
+                Text(window.title).font(.system(size: 15, weight: .semibold, design: .rounded))
+                Text(remaining <= 10 ? "Low quota" : "Remaining quota")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(remaining <= 10 ? quotaTint(provider, remaining: remaining) : theme.muted)
+                if let reset = window.reset {
+                    resetLabel(reset)
+                }
+            }
+            Spacer(minLength: 0)
+        }
+    }
+
+    private func quotaRow(_ provider: Provider, window: QuotaWindow, stale: Bool, showLastValue: Bool) -> some View {
+        let expired = (window.reset ?? .distantFuture) <= state.now
+        let remaining = 100 - window.percent
+        let status = expired ? "Awaiting refresh" : stale ? "Stale" : nil
+        let active = status == nil
+        let tint = quotaTint(provider, remaining: remaining)
+        return VStack(alignment: .leading, spacing: 5) {
+            HStack {
+                Text(window.title).fontWeight(.medium)
+                Spacer()
+                if let reset = window.reset, active { resetLabel(reset) }
+                if let status {
+                    Text(showLastValue ? "\(remaining)% left · \(status)" : status)
+                        .foregroundStyle(theme.muted)
+                } else {
+                    HStack(spacing: 3) {
+                        QuotaNumber(value: remaining)
+                        Text("left")
+                    }
+                    .fontWeight(.semibold)
+                    .foregroundStyle(tint)
+                }
+            }
+            GeometryReader { geometry in
+                Capsule().fill(theme.line)
+                    .overlay(alignment: .leading) {
+                        Capsule().fill(tint.gradient)
+                            .frame(width: active ? geometry.size.width * CGFloat(remaining) / 100 : 0)
+                            .animation(reduceMotion ? nil : .easeInOut(duration: 0.6), value: remaining)
+                    }
+            }
+            .frame(height: 5)
+            .accessibilityHidden(true)
+        }
+    }
+
+    private func resetLabel(_ reset: Date) -> some View {
+        Label {
+            Text(reset, style: .relative)
+        } icon: {
+            Image(systemName: "clock.arrow.circlepath")
+        }
         .font(.system(size: 10))
-        .padding(10)
-        .background(theme.control, in: RoundedRectangle(cornerRadius: 9))
+        .foregroundStyle(theme.muted)
+        .accessibilityHint("Time until reset")
     }
 
     private func emptyStatus(_ provider: Provider) -> String {
@@ -549,7 +782,7 @@ struct Island: View {
     }
 
     private func providerDetail(_ provider: Provider) -> some View {
-        let snapshot = state.snapshots[provider]
+        let snapshot = state.lastReading(provider)
         return ScrollView {
             VStack(alignment: .leading, spacing: 12) {
                 detailSection("Account") {
@@ -672,6 +905,9 @@ final class MeterApp: NSObject, NSApplicationDelegate {
     private var collapseDelayObserver: AnyCancellable?
     private var idleTimer: Timer?
     private var positionedDisplayID: String?
+    private var checkUpdateItem: NSMenuItem!
+    private var availableRelease: MeterRelease?
+    private var updateInProgress = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         panel = MeterPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel],
@@ -695,9 +931,11 @@ final class MeterApp: NSObject, NSApplicationDelegate {
             guard let self, self.state.expanded else { return }
             self.restartIdleTimer(after: seconds)
         }
-        let content = NSHostingView(rootView: Island(state: state) { [weak self] in
+        let content = NSHostingView(rootView: Island(state: state, resize: { [weak self] in
             self?.position()
-        })
+        }, checkForUpdates: { [weak self] in
+            self?.checkForUpdates()
+        }))
         content.sizingOptions = []
         panel.contentView = content
 
@@ -724,6 +962,9 @@ final class MeterApp: NSObject, NSApplicationDelegate {
         let refresh = NSMenuItem(title: "Refresh Usage", action: #selector(refreshUsage), keyEquivalent: "")
         refresh.target = self
         menu.addItem(refresh)
+        checkUpdateItem = NSMenuItem(title: "Check for Updates…", action: #selector(checkForUpdates), keyEquivalent: "")
+        checkUpdateItem.target = self
+        menu.addItem(checkUpdateItem)
         menu.addItem(.separator())
         menu.addItem(withTitle: "Quit Meter", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         item.menu = menu
@@ -733,11 +974,87 @@ final class MeterApp: NSObject, NSApplicationDelegate {
         screenChanged()
         panel.orderFrontRegardless()
         state.refresh()
+        checkAutomatically()
+        Timer.scheduledTimer(withTimeInterval: 3600, repeats: true) { [weak self] _ in
+            self?.checkAutomatically()
+        }
+    }
+
+    private func checkAutomatically() {
+        let last = UserDefaults.standard.object(forKey: "meter.lastUpdateCheck") as? Date ?? .distantPast
+        guard Date().timeIntervalSince(last) >= 24 * 3600 else { return }
+        queryUpdates(showResult: false)
+    }
+
+    @objc private func checkForUpdates() {
+        if let release = availableRelease { offerUpdate(release) }
+        else { queryUpdates(showResult: true) }
+    }
+
+    private func queryUpdates(showResult: Bool) {
+        guard !updateInProgress else { return }
+        updateInProgress = true
+        checkUpdateItem.title = "Checking for Updates…"
+        UserDefaults.standard.set(Date(), forKey: "meter.lastUpdateCheck")
+        DispatchQueue.global(qos: .utility).async {
+            let result = Result { try CloudUpdates.check() }
+            DispatchQueue.main.async {
+                self.updateInProgress = false
+                self.checkUpdateItem.title = "Check for Updates…"
+                switch result {
+                case .success(let release?):
+                    self.availableRelease = release
+                    self.checkUpdateItem.title = "Install Meter \(release.version)…"
+                    if showResult { self.offerUpdate(release) }
+                case .success(nil):
+                    self.availableRelease = nil
+                    if showResult { self.updateMessage("Meter is up to date", "Installed version \(CloudUpdates.installedVersion).") }
+                case .failure(let error):
+                    if showResult { self.updateMessage("Couldn’t check for updates", error.localizedDescription) }
+                }
+            }
+        }
+    }
+
+    private func offerUpdate(_ release: MeterRelease) {
+        let alert = NSAlert()
+        alert.messageText = "Update Meter to \(release.version)?"
+        alert.informativeText = "Meter will download the verified GitHub release and restart after installation."
+        alert.addButton(withTitle: "Install and Restart")
+        alert.addButton(withTitle: "Later")
+        NSApp.activate(ignoringOtherApps: true)
+        guard alert.runModal() == .alertFirstButtonReturn, !updateInProgress else { return }
+
+        updateInProgress = true
+        checkUpdateItem.title = "Installing Update…"
+        DispatchQueue.global(qos: .utility).async {
+            let result = Result { try CloudUpdates.install(release) }
+            DispatchQueue.main.async {
+                switch result {
+                case .success:
+                    NSApp.terminate(nil)
+                case .failure(let error):
+                    self.updateInProgress = false
+                    self.checkUpdateItem.title = "Install Meter \(release.version)…"
+                    self.updateMessage("Couldn’t install the update", error.localizedDescription)
+                }
+            }
+        }
+    }
+
+    private func updateMessage(_ title: String, _ message: String) {
+        let alert = NSAlert()
+        alert.messageText = title
+        alert.informativeText = message
+        alert.addButton(withTitle: "OK")
+        NSApp.activate(ignoringOtherApps: true)
+        alert.runModal()
     }
 
     @objc private func showSettings() {
         state.detail = nil
         state.managing = false
+        state.arrangingProviders = false
         state.widgetSettings = true
         state.expanded = true
         showIsland()
@@ -770,6 +1087,7 @@ final class MeterApp: NSObject, NSApplicationDelegate {
         state.detail = nil
         state.managing = false
         state.widgetSettings = false
+        state.arrangingProviders = false
     }
 
     @objc private func togglePin() { state.pinned.toggle() }
@@ -787,20 +1105,20 @@ final class MeterApp: NSObject, NSApplicationDelegate {
             return
         }
 
-        let count = min(state.providers.count, 4)
+        let count = state.pillProviders.count
         let size: CGSize
         if state.expanded {
             // Outer margins, toolbar, spacing, and card container padding.
             let overviewChrome: CGFloat = 80
-            let estimatedContent = max(56, CGFloat(state.providers.count) * 104)
+            let estimatedContent = max(56, CGFloat(state.providers.count) * 145)
             let contentHeight = state.overviewContentHeight > 0 ? state.overviewContentHeight : estimatedContent
-            let height = state.widgetSettings ? 292 : state.detail != nil ? 452 :
+            let height = state.arrangingProviders ? 430 : state.widgetSettings ? 354 : state.detail != nil ? 452 :
                 state.managing ? 390 : max(136, overviewChrome + contentHeight)
             size = CGSize(width: 340, height: height)
         } else if state.verticalPill {
-            size = CGSize(width: 56, height: max(48, 20 + count * 49))
+            size = CGSize(width: 56, height: max(48, 20 + count * 54))
         } else {
-            size = CGSize(width: max(164, count * 77 + 24), height: 48)
+            size = CGSize(width: max(164, count * 85 + 24), height: 48)
         }
 
         let displayID = screen.meterDisplayID
