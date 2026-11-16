@@ -59,6 +59,16 @@ struct Provider: Hashable, Codable, Identifiable {
     }
 }
 
+private enum MeterProfile {
+    static let smokeTest = CommandLine.arguments.contains("--smoke-test")
+    private static let suite = "local.meter.app.smoke." + UUID().uuidString
+    static let defaults = smokeTest ? UserDefaults(suiteName: suite)! : .standard
+
+    static func finishSmokeTest() {
+        defaults.removePersistentDomain(forName: suite)
+    }
+}
+
 final class MeterState: ObservableObject {
     @Published var expanded = false
     @Published var snapshots: [Provider: QuotaSnapshot] = [:]
@@ -67,7 +77,7 @@ final class MeterState: ObservableObject {
     @Published var widgetSettings = false
     @Published var arrangingProviders = false
     @Published private(set) var pillIDs: [String] = [] {
-        didSet { UserDefaults.standard.set(pillIDs, forKey: "meter.pillProviders") }
+        didSet { MeterProfile.defaults.set(pillIDs, forKey: "meter.pillProviders") }
     }
 
     var pillProviders: [Provider] {
@@ -75,50 +85,50 @@ final class MeterState: ObservableObject {
     }
     @Published var overviewContentHeight: CGFloat = 0
     static let collapseDelayRange = 1...600
-    @Published var collapseDelay = UserDefaults.standard.object(forKey: "meter.collapseDelay")
+    @Published var collapseDelay = MeterProfile.defaults.object(forKey: "meter.collapseDelay")
         .flatMap { $0 as? Int }.map { min(collapseDelayRange.upperBound, max(collapseDelayRange.lowerBound, $0)) }
         ?? 20 {
-        didSet { UserDefaults.standard.set(collapseDelay, forKey: "meter.collapseDelay") }
+        didSet { MeterProfile.defaults.set(collapseDelay, forKey: "meter.collapseDelay") }
     }
     @Published var displays: [IslandDisplay] = []
-    @Published var anchor = UserDefaults.standard.string(forKey: "meter.anchor")
+    @Published var anchor = MeterProfile.defaults.string(forKey: "meter.anchor")
         .flatMap(IslandAnchor.init(rawValue:)) ?? .top {
-        didSet { UserDefaults.standard.set(anchor.rawValue, forKey: "meter.anchor") }
+        didSet { MeterProfile.defaults.set(anchor.rawValue, forKey: "meter.anchor") }
     }
-    @Published var orientation = UserDefaults.standard.string(forKey: "meter.orientation")
+    @Published var orientation = MeterProfile.defaults.string(forKey: "meter.orientation")
         .flatMap(PillOrientation.init(rawValue:)) ?? .automatic {
-        didSet { UserDefaults.standard.set(orientation.rawValue, forKey: "meter.orientation") }
+        didSet { MeterProfile.defaults.set(orientation.rawValue, forKey: "meter.orientation") }
     }
-    @Published var displayID = UserDefaults.standard.string(forKey: "meter.display") ?? "" {
-        didSet { UserDefaults.standard.set(displayID, forKey: "meter.display") }
+    @Published var displayID = MeterProfile.defaults.string(forKey: "meter.display") ?? "" {
+        didSet { MeterProfile.defaults.set(displayID, forKey: "meter.display") }
     }
 
     var verticalPill: Bool {
         orientation == .vertical || (orientation == .automatic && anchor.prefersVertical)
     }
-    @Published private(set) var history = UserDefaults.standard.data(forKey: "meter.quotaHistory")
+    @Published private(set) var history = MeterProfile.defaults.data(forKey: "meter.quotaHistory")
         .flatMap { try? JSONDecoder().decode([String: [QuotaSnapshot]].self, from: $0) } ?? [:]
-    @Published private(set) var alerts = Set(UserDefaults.standard.stringArray(forKey: "meter.quotaAlerts") ?? [])
+    @Published private(set) var alerts = Set(MeterProfile.defaults.stringArray(forKey: "meter.quotaAlerts") ?? [])
     @Published var alertPermissionDenied = false
-    @Published var providers = UserDefaults.standard.data(forKey: "meter.providers")
+    @Published var providers = MeterProfile.defaults.data(forKey: "meter.providers")
         .flatMap { try? JSONDecoder().decode([Provider].self, from: $0) }
         ?? [.claude, .codex, .grokBot, .antigravity] {
         didSet {
             if let data = try? JSONEncoder().encode(providers) {
-                UserDefaults.standard.set(data, forKey: "meter.providers")
+                MeterProfile.defaults.set(data, forKey: "meter.providers")
             }
         }
     }
 
     init() {
-        let saved = UserDefaults.standard.stringArray(forKey: "meter.pillProviders")
+        let saved = MeterProfile.defaults.stringArray(forKey: "meter.pillProviders")
         let requested = saved ?? Array(providers.prefix(4)).map(\.id)
         var seen = Set<String>()
         pillIDs = Array(requested.filter { id in
             providers.contains { $0.id == id } && seen.insert(id).inserted
         }.prefix(4))
         if saved != pillIDs {
-            UserDefaults.standard.set(pillIDs, forKey: "meter.pillProviders")
+            MeterProfile.defaults.set(pillIDs, forKey: "meter.pillProviders")
         }
     }
 
@@ -202,7 +212,7 @@ final class MeterState: ObservableObject {
         history[provider.id] = Array(((history[provider.id] ?? []) + [snapshot])
             .filter { $0.captured >= cutoff }.suffix(2200))
         if let data = try? JSONEncoder().encode(history) {
-            UserDefaults.standard.set(data, forKey: "meter.quotaHistory")
+            MeterProfile.defaults.set(data, forKey: "meter.quotaHistory")
         }
         if alerts.contains(provider.id), let previous,
            let window = snapshot.windows.first(where: { window in
@@ -223,7 +233,7 @@ final class MeterState: ObservableObject {
     func setAlerts(_ enabled: Bool, for provider: Provider) {
         if !enabled {
             alerts.remove(provider.id)
-            UserDefaults.standard.set(Array(alerts), forKey: "meter.quotaAlerts")
+            MeterProfile.defaults.set(Array(alerts), forKey: "meter.quotaAlerts")
             return
         }
         UNUserNotificationCenter.current().requestAuthorization(options: [.alert]) { granted, _ in
@@ -231,14 +241,14 @@ final class MeterState: ObservableObject {
                 self.alertPermissionDenied = !granted
                 if granted {
                     self.alerts.insert(provider.id)
-                    UserDefaults.standard.set(Array(self.alerts), forKey: "meter.quotaAlerts")
+                    MeterProfile.defaults.set(Array(self.alerts), forKey: "meter.quotaAlerts")
                 }
             }
         }
     }
 
-    @Published var pinned = UserDefaults.standard.object(forKey: "meter.pinned") as? Bool ?? true {
-        didSet { UserDefaults.standard.set(pinned, forKey: "meter.pinned") }
+    @Published var pinned = MeterProfile.defaults.object(forKey: "meter.pinned") as? Bool ?? true {
+        didSet { MeterProfile.defaults.set(pinned, forKey: "meter.pinned") }
     }
     @Published var now = Date()
     @Published var detail: Provider?
@@ -312,8 +322,8 @@ struct Island: View {
                 .overlay { shell.strokeBorder(theme.border) }
         }
         .padding(4)
-        .onReceive(localClock) { _ in state.loadLocalSnapshots() }
-        .onReceive(refreshClock) { _ in state.refresh() }
+        .onReceive(localClock) { _ in if !MeterProfile.smokeTest { state.loadLocalSnapshots() } }
+        .onReceive(refreshClock) { _ in if !MeterProfile.smokeTest { state.refresh() } }
         .onReceive(clock) { state.now = $0 }
         .onChange(of: state.expanded) { _ in resize() }
         .onChange(of: state.detail) { _ in resize() }
@@ -973,6 +983,16 @@ final class MeterApp: NSObject, NSApplicationDelegate {
                                                name: NSApplication.didChangeScreenParametersNotification, object: nil)
         screenChanged()
         panel.orderFrontRegardless()
+        if MeterProfile.smokeTest {
+            state.expanded = true
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [self] in
+                let initialized = panel.isVisible && state.expanded && panel.frame.height > 48
+                MeterProfile.finishSmokeTest()
+                if initialized { print("Meter launched and expanded with isolated preferences.") }
+                exit(initialized ? 0 : 1)
+            }
+            return
+        }
         state.refresh()
         checkAutomatically()
         Timer.scheduledTimer(withTimeInterval: 3600, repeats: true) { [weak self] _ in
@@ -981,7 +1001,7 @@ final class MeterApp: NSObject, NSApplicationDelegate {
     }
 
     private func checkAutomatically() {
-        let last = UserDefaults.standard.object(forKey: "meter.lastUpdateCheck") as? Date ?? .distantPast
+        let last = MeterProfile.defaults.object(forKey: "meter.lastUpdateCheck") as? Date ?? .distantPast
         guard Date().timeIntervalSince(last) >= 24 * 3600 else { return }
         queryUpdates(showResult: false)
     }
@@ -995,7 +1015,7 @@ final class MeterApp: NSObject, NSApplicationDelegate {
         guard !updateInProgress else { return }
         updateInProgress = true
         checkUpdateItem.title = "Checking for Updates…"
-        UserDefaults.standard.set(Date(), forKey: "meter.lastUpdateCheck")
+        MeterProfile.defaults.set(Date(), forKey: "meter.lastUpdateCheck")
         DispatchQueue.global(qos: .utility).async {
             let result = Result { try CloudUpdates.check() }
             DispatchQueue.main.async {

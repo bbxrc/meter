@@ -1,12 +1,16 @@
 #!/bin/bash
 set -euo pipefail
 cd "$(dirname "$0")/.."
-if [[ $# -gt 1 || (${1:-} != "" && ${1:-} != "--universal") ]]; then
-    echo "Usage: $0 [--universal]" >&2
+if [[ $# -gt 1 || (${1:-} != "" && ${1:-} != "--universal" && ${1:-} != "--arm64") ]]; then
+    echo "Usage: $0 [--universal | --arm64]" >&2
     exit 2
 fi
-swift build -c release
-bin="$(swift build -c release --show-bin-path)"
+target=()
+if [[ ${1:-} == "--arm64" && $(uname -m) != "arm64" ]]; then
+    target=(--triple arm64-apple-macosx13.0)
+fi
+swift build -c release ${target[@]+"${target[@]}"}
+bin="$(swift build -c release ${target[@]+"${target[@]}"} --show-bin-path)"
 bundle="$PWD/dist/Meter.app"
 mkdir -p "$bundle/Contents/MacOS" "$bundle/Contents/Resources"
 cp Assets/*.png "$bundle/Contents/Resources/"
@@ -39,13 +43,20 @@ cat > "$bundle/Contents/Info.plist" <<'PLIST'
     <key>CFBundleName</key><string>Meter</string>
     <key>CFBundleIconFile</key><string>Meter.icns</string>
     <key>CFBundlePackageType</key><string>APPL</string>
-    <key>CFBundleShortVersionString</key><string>0.2.1</string>
-    <key>CFBundleVersion</key><string>3</string>
+    <key>CFBundleShortVersionString</key><string>0.2.2</string>
+    <key>CFBundleVersion</key><string>4</string>
     <key>LSMinimumSystemVersion</key><string>13.0</string>
     <key>LSUIElement</key><true/>
 </dict>
 </plist>
 PLIST
-codesign --force --sign - "$bundle"
+if [[ ${1:-} == "--arm64" ]]; then
+    test "$(lipo -archs "$bundle/Contents/MacOS/Meter")" = arm64
+fi
+if [[ -n ${METER_SIGN_IDENTITY:-} ]]; then
+    codesign --force --options runtime --timestamp --sign "$METER_SIGN_IDENTITY" "$bundle"
+else
+    codesign --force --sign - "$bundle"
+fi
 codesign --verify --strict "$bundle"
 printf '%s\n' "$bundle"

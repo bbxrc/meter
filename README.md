@@ -4,15 +4,15 @@ A native macOS usage island for AI quota tracking. The compact pill shows the lo
 
 ## Install
 
-Download `Meter-0.2.1-universal.dmg` from the GitHub release. Open it, drag **Meter** into **Applications**, and launch Meter from there. The build supports Apple silicon and Intel Macs running macOS 13 or later. The app appears as a gauge in the menu bar.
+Download the latest Apple Silicon DMG from [GitHub Releases](https://github.com/bbxrc/meter/releases/latest). Open it, drag **Meter** into **Applications**, and open Meter there. Meter requires macOS 13 or later and appears as a gauge in the menu bar.
 
-This build is ad hoc signed and is not notarized. macOS Gatekeeper may block a downloaded copy.
+The Apple Silicon release is signed with Developer ID and notarized by Apple. Install version 0.2.2 from the DMG once if you are upgrading from an earlier release. The older updater only looks for universal installers.
 
 ## Updates
 
-Install version 0.2.0 or later from the DMG to enable in-app updates. Meter checks its private GitHub release channel at most once per day. Use **Check for Updates** in the menu bar or Widget settings to check immediately. An available update can be installed with **Install and Restart**.
+Meter checks its private GitHub release channel at most once per day. Use **Check for Updates** in the menu bar or Widget settings to check immediately. An available update can be installed with **Install and Restart**.
 
-Update checks require [GitHub CLI](https://cli.github.com/) signed in to GitHub with read access to `bbxrc/meter`. Meter uses that existing login, verifies the installer against GitHub’s SHA-256 digest, and checks the downloaded app’s code signature, bundle identifier, and version before replacing the app. Install Meter in a writable Applications folder.
+Update checks require [GitHub CLI](https://cli.github.com/) signed in to GitHub with read access to `bbxrc/meter`. Meter uses that existing login and verifies the installer against GitHub’s SHA-256 digest. It also checks the downloaded app’s version, BOPO Creative Studio Developer ID signature, and Gatekeeper result. Install Meter in a writable Applications folder.
 
 ## Build and open
 
@@ -23,7 +23,7 @@ Requires macOS 13 or later and Swift 5.9 or later.
 open dist/Meter.app
 ```
 
-Run `./scripts/build-dmg.sh` to build the universal disk image in `dist/`.
+Run `./scripts/build-dmg.sh` to build a universal development image. To build the signed Apple Silicon release, set `METER_SIGN_IDENTITY` to the Developer ID Application identity name or certificate hash and run `./scripts/build-dmg.sh --arm64`. Submit the resulting DMG with `xcrun notarytool submit` using a locally configured Keychain profile. Publish the image only after Apple accepts it, the stapled ticket validates, and Gatekeeper accepts both the DMG and the app it contains.
 
 Meter uses Daymark’s local time palette, with a sky gradient and translucent panels. Use the pin in the expanded island or **Always on Top** in the gauge menu to control whether Meter floats above other windows. The gauge menu can also show, hide, or quit Meter.
 

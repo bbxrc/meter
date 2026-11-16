@@ -12,6 +12,7 @@ struct MeterRelease {
 enum CloudUpdates {
     private static let repo = "bbxrc/meter"
     private static let bundleID = "local.meter.app"
+    private static let developerTeam = "XGMVRF5MFT"
 
     static var installedVersion: String {
         Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.0.0"
@@ -34,12 +35,17 @@ enum CloudUpdates {
             throw UpdateError("The GitHub release has an invalid version.")
         }
         guard version.compare(current, options: .numeric) == .orderedDescending else { return nil }
-        let name = "Meter-\(version)-universal.dmg"
-        guard let digest = release.assets.first(where: { $0.name == name })?.digest,
+        #if arch(arm64)
+        let names = ["Meter-\(version)-arm64.dmg", "Meter-\(version)-universal.dmg"]
+        #else
+        let names = ["Meter-\(version)-universal.dmg"]
+        #endif
+        guard let asset = names.compactMap({ name in release.assets.first { $0.name == name } }).first,
+              let digest = asset.digest,
               digest.range(of: #"^sha256:[0-9a-f]{64}$"#, options: .regularExpression) != nil else {
-            throw UpdateError("This release has no verified Meter installer.")
+            throw UpdateError("This release has no verified Meter installer for this Mac.")
         }
-        return MeterRelease(version: version, asset: name, digest: digest)
+        return MeterRelease(version: version, asset: asset.name, digest: digest)
     }
 
     static func install(_ release: MeterRelease, into installed: URL = Bundle.main.bundleURL,
@@ -78,7 +84,12 @@ enum CloudUpdates {
               bundle.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String == release.version else {
             throw UpdateError("The downloaded app does not match this release.")
         }
-        _ = try run("/usr/bin/codesign", ["--verify", "--strict", "--all-architectures", stagedApp.path])
+        let requirement = "=anchor apple generic and identifier \"\(bundleID)\" and " +
+            "certificate leaf[subject.OU] = \"\(developerTeam)\" and " +
+            "certificate leaf[field.1.2.840.113635.100.6.1.13] exists"
+        _ = try run("/usr/bin/codesign", ["--verify", "--strict", "--all-architectures",
+                                        "-R", requirement, stagedApp.path])
+        _ = try run("/usr/sbin/spctl", ["--assess", "--type", "execute", stagedApp.path])
         try swap(installed, stagedApp)
 
         if relaunch {
