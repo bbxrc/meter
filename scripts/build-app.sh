@@ -20,7 +20,11 @@ if [[ ${1:-} == "--universal" ]]; then
     swift build -c release "${other[@]}"
     other_bin="$(swift build -c release "${other[@]}" --show-bin-path)"
     lipo -create "$bin/Meter" "$other_bin/Meter" -output "$bundle/Contents/MacOS/Meter"
-    lipo "$bundle/Contents/MacOS/Meter" -verify_arch arm64 x86_64
+    architectures=" $(lipo -archs "$bundle/Contents/MacOS/Meter") "
+    if [[ "$architectures" != *" arm64 "* || "$architectures" != *" x86_64 "* ]]; then
+        echo "Expected both arm64 and x86_64 slices, got:$architectures" >&2
+        exit 1
+    fi
 else
     cp "$bin/Meter" "$bundle/Contents/MacOS/Meter"
 fi
