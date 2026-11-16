@@ -4,13 +4,13 @@ A native macOS usage island for AI quota tracking. The compact pill shows the lo
 
 ## Install
 
-Download `Meter-0.2.0-universal.dmg` from the GitHub release. Open it, drag **Meter** into **Applications**, and launch Meter from there. The build supports Apple silicon and Intel Macs running macOS 13 or later. The app appears as a gauge in the menu bar.
+Download `Meter-0.2.1-universal.dmg` from the GitHub release. Open it, drag **Meter** into **Applications**, and launch Meter from there. The build supports Apple silicon and Intel Macs running macOS 13 or later. The app appears as a gauge in the menu bar.
 
 This build is ad hoc signed and is not notarized. macOS Gatekeeper may block a downloaded copy.
 
 ## Updates
 
-Install version 0.2.0 once from the DMG to enable in-app updates. Meter checks its private GitHub release channel at most once per day. Use **Check for Updates** in the menu bar or Widget settings to check immediately. An available update can be installed with **Install and Restart**.
+Install version 0.2.0 or later from the DMG to enable in-app updates. Meter checks its private GitHub release channel at most once per day. Use **Check for Updates** in the menu bar or Widget settings to check immediately. An available update can be installed with **Install and Restart**.
 
 Update checks require [GitHub CLI](https://cli.github.com/) signed in to GitHub with read access to `bbxrc/meter`. Meter uses that existing login, verifies the installer against GitHub’s SHA-256 digest, and checks the downloaded app’s code signature, bundle identifier, and version before replacing the app. Install Meter in a writable Applications folder.
 

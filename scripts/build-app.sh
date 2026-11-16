@@ -10,6 +10,7 @@ bin="$(swift build -c release --show-bin-path)"
 bundle="$PWD/dist/Meter.app"
 mkdir -p "$bundle/Contents/MacOS" "$bundle/Contents/Resources"
 cp Assets/*.png "$bundle/Contents/Resources/"
+cp Assets/Meter.icns "$bundle/Contents/Resources/"
 if [[ ${1:-} == "--universal" ]]; then
     if [[ $(uname -m) == "arm64" ]]; then
         other_arch=x86_64
@@ -36,9 +37,10 @@ cat > "$bundle/Contents/Info.plist" <<'PLIST'
     <key>CFBundleExecutable</key><string>Meter</string>
     <key>CFBundleIdentifier</key><string>local.meter.app</string>
     <key>CFBundleName</key><string>Meter</string>
+    <key>CFBundleIconFile</key><string>Meter.icns</string>
     <key>CFBundlePackageType</key><string>APPL</string>
-    <key>CFBundleShortVersionString</key><string>0.2.0</string>
-    <key>CFBundleVersion</key><string>2</string>
+    <key>CFBundleShortVersionString</key><string>0.2.1</string>
+    <key>CFBundleVersion</key><string>3</string>
     <key>LSMinimumSystemVersion</key><string>13.0</string>
     <key>LSUIElement</key><true/>
 </dict>
