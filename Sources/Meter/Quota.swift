@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 
 struct QuotaWindow: Codable {
     let usedPercent: Double
@@ -73,41 +74,91 @@ enum QuotaSource {
         }
     }
 
-    static func refreshClaude() -> QuotaSnapshot? {
-        let home = FileManager.default.homeDirectoryForCurrentUser
-        let root = home.appendingPathComponent("Library/Application Support/Claude/claude-code")
-        let desktopCLI = FileManager.default.enumerator(at: root, includingPropertiesForKeys: nil)?
-            .compactMap { $0 as? URL }
-            .filter { $0.path.hasSuffix("/claude.app/Contents/MacOS/claude") }
-            .sorted { $0.path.compare($1.path, options: .numeric) == .orderedDescending } ?? []
-        let candidates = [home.appendingPathComponent(".local/bin/claude"),
-                          URL(fileURLWithPath: "/opt/homebrew/bin/claude"),
-                          URL(fileURLWithPath: "/usr/local/bin/claude")] + desktopCLI
-        guard let executable = candidates.first(where: { FileManager.default.isExecutableFile(atPath: $0.path) }) else {
-            return nil
+    static func claudeExecutables(home: URL = FileManager.default.homeDirectoryForCurrentUser,
+                                  environment: [String: String] = ProcessInfo.processInfo.environment) -> [URL] {
+        let files = FileManager.default
+        var paths = [home.appendingPathComponent(".local/bin/claude"),
+                     URL(fileURLWithPath: "/opt/homebrew/bin/claude"),
+                     URL(fileURLWithPath: "/usr/local/bin/claude")]
+        for path in (environment["PATH"] ?? "").split(separator: ":") where path.hasPrefix("/") {
+            paths.append(URL(fileURLWithPath: String(path)).appendingPathComponent("claude"))
         }
-        let process = Process()
-        process.executableURL = executable
-        process.currentDirectoryURL = FileManager.default.temporaryDirectory
-        process.arguments = ["--strict-mcp-config", "--settings",
-                             #"{"remoteControlAtStartup":false,"disableAllHooks":true}"#,
-                             "--tools", "", "--no-session-persistence", "-p", "/usage"]
-        process.standardInput = FileHandle.nullDevice
-        process.standardError = FileHandle.nullDevice
-        let output = Pipe()
-        process.standardOutput = output
-        guard (try? process.run()) != nil else { return nil }
-        let timeout = DispatchWorkItem { if process.isRunning { process.terminate() } }
-        DispatchQueue.global().asyncAfter(deadline: .now() + 15, execute: timeout)
-        let data = output.fileHandleForReading.readDataToEndOfFile()
-        timeout.cancel()
-        process.waitUntilExit()
-        guard process.terminationStatus == 0, let report = String(data: data, encoding: .utf8) else { return nil }
-        return parseClaudeUsage(report, captured: Date())
+        let roots = [
+            ("Library/Application Support/Claude/claude-code", "/claude.app/Contents/MacOS/claude"),
+            (".vscode/extensions", "/resources/native-binary/claude"),
+            (".cursor/extensions", "/resources/native-binary/claude"),
+            (".nvm/versions/node", "/bin/claude"),
+            (".npm-global", "/bin/claude"),
+            (".volta/bin", "/claude")
+        ]
+        for (root, suffix) in roots {
+            let found = files.enumerator(at: home.appendingPathComponent(root),
+                                         includingPropertiesForKeys: nil)?
+                .compactMap { $0 as? URL }
+                .filter { $0.path.hasSuffix(suffix) && files.isExecutableFile(atPath: $0.path) }
+                .sorted { $0.path.compare($1.path, options: .numeric) == .orderedDescending } ?? []
+            paths.append(contentsOf: found)
+        }
+        var seen = Set<String>()
+        return paths.filter {
+            files.isExecutableFile(atPath: $0.path) && seen.insert($0.resolvingSymlinksInPath().path).inserted
+        }
+    }
+
+    struct ClaudeResult {
+        let snapshot: QuotaSnapshot?
+        let message: String?
+    }
+
+    static func refreshClaude() -> QuotaSnapshot? {
+        claudeUsage().snapshot
+    }
+
+    static func claudeUsage() -> ClaudeResult {
+        let candidates = claudeExecutables()
+        guard !candidates.isEmpty else {
+            return ClaudeResult(snapshot: nil, message: "Install Claude Code, then sign in on this Mac. Claude chat alone does not provide Meter with a usage reader.")
+        }
+        var environment = ProcessInfo.processInfo.environment
+        let directories = candidates.map { $0.deletingLastPathComponent().path } +
+            ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"]
+        environment["PATH"] = (directories + [environment["PATH"] ?? ""]).joined(separator: ":")
+        // Each CLI authenticates through its own supported sign-in.
+        let deadline = Date().addingTimeInterval(45)
+        for executable in candidates.prefix(4) {
+            let remaining = deadline.timeIntervalSinceNow
+            guard remaining > 0 else { break }
+            let process = Process()
+            process.executableURL = executable
+            process.environment = environment
+            process.currentDirectoryURL = FileManager.default.temporaryDirectory
+            process.arguments = ["--strict-mcp-config", "--settings",
+                                 #"{"remoteControlAtStartup":false,"disableAllHooks":true}"#,
+                                 "--tools", "", "--no-session-persistence", "-p", "/usage"]
+            process.standardInput = FileHandle.nullDevice
+            process.standardError = FileHandle.nullDevice
+            let output = Pipe()
+            process.standardOutput = output
+            guard (try? process.run()) != nil else { continue }
+            let timeout = DispatchWorkItem {
+                if process.isRunning { process.terminate() }
+                DispatchQueue.global().asyncAfter(deadline: .now() + 1) {
+                    if process.isRunning { kill(process.processIdentifier, SIGKILL) }
+                }
+            }
+            DispatchQueue.global().asyncAfter(deadline: .now() + min(20, remaining), execute: timeout)
+            let data = output.fileHandleForReading.readDataToEndOfFile()
+            timeout.cancel()
+            process.waitUntilExit()
+            guard process.terminationStatus == 0, let report = String(data: data, encoding: .utf8),
+                  let snapshot = parseClaudeUsage(report, captured: Date()) else { continue }
+            return ClaudeResult(snapshot: snapshot, message: nil)
+        }
+        return ClaudeResult(snapshot: nil, message: "Claude Code could not return subscription usage. Open Claude Code on this Mac, sign in, and run /usage. Meter needs a Claude subscription with available quota data. Then refresh Meter.")
     }
 
     static func parseClaudeUsage(_ report: String, captured: Date) -> QuotaSnapshot? {
-        let pattern = #"(?m)^Current (session|week)(?: \(([^)]+)\))?: ([0-9]+(?:\.[0-9]+)?)% used(?: · resets ([^\r\n]+))?"#
+        let pattern = #"(?mi)^\h*Current\h+(session|week)(?: \(([^)]+)\))?:\h*([0-9]+(?:\.[0-9]+)?)% used(?: · resets ([^\r\n]+))?"#
         guard let expression = try? NSRegularExpression(pattern: pattern) else { return nil }
         let report = report.replacingOccurrences(of: "\u{1B}" + #"\[[0-9;]*m"#, with: "", options: .regularExpression)
         let source = report as NSString

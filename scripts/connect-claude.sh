@@ -1,7 +1,9 @@
 #!/bin/bash
 set -euo pipefail
 cd "$(dirname "$0")/.."
-meter="$PWD/dist/Meter.app/Contents/MacOS/Meter"
+meter="/Applications/Meter.app/Contents/MacOS/Meter"
+if [[ ! -x "$meter" ]]; then meter="$HOME/Applications/Meter.app/Contents/MacOS/Meter"; fi
+if [[ ! -x "$meter" ]]; then meter="$PWD/dist/Meter.app/Contents/MacOS/Meter"; fi
 if [[ ! -x "$meter" ]]; then
     echo "Build Meter before connecting Claude Code." >&2
     exit 1

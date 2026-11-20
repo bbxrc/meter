@@ -4,7 +4,7 @@ A native macOS usage island for AI quota tracking. The compact pill shows the lo
 
 ## Install
 
-Download the latest Apple Silicon DMG from [GitHub Releases](https://github.com/bbxrc/meter/releases/latest). Open it, drag **Meter** into **Applications**, and open Meter there. Meter requires macOS 13 or later and appears as a gauge in the menu bar.
+Download the latest Apple Silicon DMG from [GitHub Releases](https://github.com/bbxrc/meter/releases/latest). Open it, drag **Meter** into **Applications**, and open Meter there. Meter requires macOS 13 or later and appears as a gauge in the menu bar. Meter registers to open at login when you first launch it from Applications. Change this in **Widget settings → Launch at Login**.
 
 The Apple Silicon release is signed with Developer ID and notarized by Apple. Install version 0.2.2 from the DMG once if you are upgrading from an earlier release. The older updater only looks for universal installers.
 
@@ -36,3 +36,11 @@ Use the gear in the expanded island to choose its monitor, screen position, or c
 - **Gemini Antigravity, Gemini, Grok, Cursor, and ChatGPT** appear in the provider list as unavailable for automatic connection. Grok Bot and Codex have their own entries.
 
 The countdown uses the provider’s reset timestamp. The update label reports when the provider reading was captured. Meter keeps up to seven days of observed quota history locally. Stale readings are marked after 15 minutes for Claude and Codex and 30 minutes for Grok Bot. Provider details keep the last observed values and show recent use when readings in the same quota window span 15 to 60 minutes.
+
+### Claude on another Mac
+
+Meter needs a signed-in Claude Code installation on each Mac. A Claude Desktop chat sign-in alone may not provide Claude Code subscription usage. If usage is unavailable, open Claude Code on that Mac, sign in, and confirm that `/usage` shows quota percentages. Meter displays a connection message when that check fails.
+
+Meter discovers native, Homebrew, npm/NVM, VS Code, Cursor, and Claude Desktop CLI installations. It retries available copies and supplies their executable directories to the child process PATH so npm installations can locate Node. A custom `CLAUDE_CONFIG_DIR` must be available to Meter's process to select a nondefault Claude profile.
+
+Run the portability regression check with `swiftc Sources/Meter/Quota.swift tests/claude-usage.swift -o /tmp/meter-claude-check && /tmp/meter-claude-check`.

@@ -2,6 +2,7 @@ import AppKit
 import Charts
 import Combine
 import QuartzCore
+import ServiceManagement
 import SwiftUI
 import UserNotifications
 
@@ -70,9 +71,55 @@ private enum MeterProfile {
 }
 
 final class MeterState: ObservableObject {
+    private let loginConfiguredKey = "meter.loginItemConfigured"
+    private let loginItem = SMAppService.mainApp
+    let loginItemAvailable: Bool = {
+        let folder = Bundle.main.bundleURL.resolvingSymlinksInPath().deletingLastPathComponent().path
+        let userApplications = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Applications").resolvingSymlinksInPath().path
+        return !MeterProfile.smokeTest && (folder == "/Applications" || folder == userApplications)
+    }()
+    @Published private(set) var launchesAtLogin = false
+    @Published private(set) var loginItemMessage: String?
+
+    func configureLoginItem() {
+        guard loginItemAvailable else { return }
+        if !MeterProfile.defaults.bool(forKey: loginConfiguredKey) && loginItem.status == .notRegistered {
+            setLaunchAtLogin(true)
+        } else {
+            refreshLoginItemStatus()
+            if launchesAtLogin { MeterProfile.defaults.set(true, forKey: loginConfiguredKey) }
+        }
+    }
+
+    func refreshLoginItemStatus() {
+        guard loginItemAvailable else { return }
+        let status = loginItem.status
+        launchesAtLogin = status == .enabled || status == .requiresApproval
+        loginItemMessage = status == .requiresApproval
+            ? "Allow Meter in System Settings → General → Login Items."
+            : nil
+    }
+
+    func setLaunchAtLogin(_ enabled: Bool) {
+        guard loginItemAvailable else { return }
+        do {
+            if enabled { try loginItem.register() }
+            else { try loginItem.unregister() }
+            MeterProfile.defaults.set(true, forKey: loginConfiguredKey)
+            refreshLoginItemStatus()
+        } catch {
+            refreshLoginItemStatus()
+            if loginItemMessage == nil {
+                loginItemMessage = "Couldn’t change the login item. Check System Settings → General → Login Items."
+            }
+        }
+    }
+
     @Published var expanded = false
     @Published var snapshots: [Provider: QuotaSnapshot] = [:]
     @Published var refreshing = false
+    @Published private(set) var claudeError: String?
     @Published var managing = false
     @Published var widgetSettings = false
     @Published var arrangingProviders = false
@@ -188,8 +235,16 @@ final class MeterState: ObservableObject {
         refreshing = true
         let group = DispatchGroup()
         let queue = DispatchQueue.global(qos: .utility)
-        let readers: [(Provider, () -> QuotaSnapshot?)] = [(.codex, QuotaSource.codexSnapshot),
-                                                          (.claude, QuotaSource.refreshClaude)]
+        if providers.contains(.claude) && (only == nil || only == .claude) {
+            queue.async(group: group) {
+                let result = QuotaSource.claudeUsage()
+                DispatchQueue.main.async {
+                    self.claudeError = result.message
+                    if let snapshot = result.snapshot { self.accept(snapshot, for: .claude) }
+                }
+            }
+        }
+        let readers: [(Provider, () -> QuotaSnapshot?)] = [(.codex, QuotaSource.codexSnapshot)]
         for (provider, read) in readers where providers.contains(provider) && (only == nil || only == provider) {
             queue.async(group: group) {
                 if let snapshot = read() {
@@ -275,6 +330,14 @@ struct Island: View {
     private var theme: DaylightTheme { DaylightTheme(date: state.now) }
     private let clock = Timer.publish(every: 15, tolerance: 2, on: .main, in: .common).autoconnect()
 
+    private var contentTransition: AnyTransition {
+        guard !reduceMotion else { return .identity }
+        return .asymmetric(
+            insertion: .opacity.animation(.easeOut(duration: 0.20).delay(0.07)),
+            removal: .opacity.animation(.easeIn(duration: 0.12))
+        )
+    }
+
     private var shell: RoundedRectangle {
         RoundedRectangle(cornerRadius: state.expanded ? 21 : 22)
     }
@@ -282,7 +345,7 @@ struct Island: View {
     var body: some View {
         Group {
             if state.expanded {
-                expanded.transition(.opacity.combined(with: .scale(scale: reduceMotion ? 1 : 0.98)))
+                expanded.transition(contentTransition)
             } else {
                 Button {
                     state.expanded = true
@@ -305,16 +368,33 @@ struct Island: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .contentShape(Rectangle())
                 }
-                .accessibilityLabel("Show AI usage")
+                .accessibilityLabel("Show Meter")
                 .buttonStyle(UsagePressStyle())
-                .transition(.opacity)
+                .transition(contentTransition)
             }
         }
-        .animation(reduceMotion ? nil : .easeInOut(duration: 0.24), value: state.expanded)
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.32), value: state.expanded)
         .buttonStyle(.plain)
         .foregroundStyle(theme.ink)
         .environment(\.colorScheme, theme.isDark ? .dark : .light)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .clipShape(shell)
+        .overlay {
+            if !state.expanded {
+                overviewCards
+                    .frame(width: 296)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .hidden()
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+            }
+        }
+        .onPreferenceChange(OverviewHeight.self) { height in
+            let measured = ceil(height)
+            if measured > 0, measured != state.overviewContentHeight {
+                state.overviewContentHeight = measured
+            }
+        }
         .background {
             theme.sky
                 .overlay { if !state.expanded { theme.glass } }
@@ -392,8 +472,15 @@ struct Island: View {
     private var expanded: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 6) {
+                if state.detail == nil && !state.managing && !state.widgetSettings {
+                    Image(nsImage: NSApplication.shared.applicationIconImage)
+                        .resizable()
+                        .scaledToFit()
+                        .frame(width: 24, height: 24)
+                        .accessibilityHidden(true)
+                }
                 Text(state.arrangingProviders ? "Provider layout" : state.widgetSettings ? "Widget settings" :
-                     (state.managing ? "Providers" : (state.detail.map(\.name) ?? "AI usage")))
+                     (state.managing ? "Providers" : (state.detail.map(\.name) ?? "Meter")))
                     .font(.system(size: 17, weight: .bold, design: .rounded))
                     .accessibilityAddTraits(.isHeader)
                 Spacer()
@@ -433,20 +520,7 @@ struct Island: View {
                     providerDetail(provider)
                 } else {
                     ScrollView {
-                        VStack(spacing: 7) {
-                            ForEach(state.providers) { card($0) }
-                            if state.providers.isEmpty {
-                                Button("Add a provider") { state.managing = true }.padding(12)
-                            }
-                        }
-                        .background {
-                            GeometryReader { geometry in
-                                Color.clear.preference(key: OverviewHeight.self, value: geometry.size.height)
-                            }
-                        }
-                    }
-                    .onPreferenceChange(OverviewHeight.self) { height in
-                        if height > 0 { state.overviewContentHeight = ceil(height) }
+                        overviewCards
                     }
                 }
             }
@@ -456,6 +530,20 @@ struct Island: View {
             .frame(maxHeight: .infinity)
         }
         .padding(10)
+    }
+
+    private var overviewCards: some View {
+        VStack(spacing: 7) {
+            ForEach(state.providers) { card($0) }
+            if state.providers.isEmpty {
+                Button("Add a provider") { state.managing = true }.padding(12)
+            }
+        }
+        .background {
+            GeometryReader { geometry in
+                Color.clear.preference(key: OverviewHeight.self, value: geometry.size.height)
+            }
+        }
     }
 
     private var widgetPreferences: some View {
@@ -505,6 +593,14 @@ struct Island: View {
             }
 
             Toggle("Always on top", isOn: $state.pinned)
+            Toggle("Launch at Login", isOn: Binding(
+                get: { state.loginItemAvailable ? state.launchesAtLogin : true },
+                set: { state.setLaunchAtLogin($0) }
+            ))
+            .disabled(!state.loginItemAvailable)
+            if let message = state.loginItemMessage ?? (state.loginItemAvailable ? nil : "Install Meter in Applications to launch it at login.") {
+                Text(message).foregroundStyle(theme.muted).fixedSize(horizontal: false, vertical: true)
+            }
             Button("Check for Updates…", action: checkForUpdates)
                 .foregroundStyle(theme.accent)
             Button {
@@ -522,6 +618,7 @@ struct Island: View {
         .font(.system(size: 12))
         .padding(10)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .onAppear { state.refreshLoginItemStatus() }
     }
 
     private var providerLayout: some View {
@@ -788,6 +885,7 @@ struct Island: View {
     private func emptyStatus(_ provider: Provider) -> String {
         if provider.automaticSource == nil { return "Automatic connection unavailable" }
         if state.refreshing { return "Checking usage…" }
+        if provider == .claude, let error = state.claudeError { return error }
         return provider == .grokBot ? "Open Grok Bot → Settings → Usage" : "Check your \(provider.name) sign-in"
     }
 
@@ -804,6 +902,9 @@ struct Island: View {
                 detailSection("Rate limits") {
                     if let snapshot { liveCard(provider, snapshot: snapshot) }
                     else { Text(emptyStatus(provider)).foregroundStyle(theme.muted) }
+                    if provider == .claude, snapshot != nil, let error = state.claudeError {
+                        Text(error).foregroundStyle(theme.muted)
+                    }
                     if provider == .grokBot {
                         Text("Updates when Grok Bot saves a fresh reading. Open Settings → Usage in Grok Bot to check it.")
                             .foregroundStyle(theme.muted)
@@ -915,6 +1016,8 @@ final class MeterApp: NSObject, NSApplicationDelegate {
     private var collapseDelayObserver: AnyCancellable?
     private var idleTimer: Timer?
     private var positionedDisplayID: String?
+    private var targetFrame: NSRect?
+    private var positionScheduled = false
     private var checkUpdateItem: NSMenuItem!
     private var availableRelease: MeterRelease?
     private var updateInProgress = false
@@ -942,7 +1045,7 @@ final class MeterApp: NSObject, NSApplicationDelegate {
             self.restartIdleTimer(after: seconds)
         }
         let content = NSHostingView(rootView: Island(state: state, resize: { [weak self] in
-            self?.position()
+            self?.schedulePosition()
         }, checkForUpdates: { [weak self] in
             self?.checkForUpdates()
         }))
@@ -986,18 +1089,27 @@ final class MeterApp: NSObject, NSApplicationDelegate {
         if MeterProfile.smokeTest {
             state.expanded = true
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [self] in
-                let initialized = panel.isVisible && state.expanded && panel.frame.height > 48
-                MeterProfile.finishSmokeTest()
-                if initialized { print("Meter launched and expanded with isolated preferences.") }
-                exit(initialized ? 0 : 1)
+                let expanded = panel.isVisible && state.expanded && panel.frame.height > 48
+                collapseIsland()
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [self] in
+                    let collapsed = panel.isVisible && !state.expanded && panel.frame == targetFrame
+                    MeterProfile.finishSmokeTest()
+                    if expanded && collapsed { print("Meter launched, expanded, and collapsed with isolated preferences.") }
+                    exit(expanded && collapsed ? 0 : 1)
+                }
             }
             return
         }
+        state.configureLoginItem()
         state.refresh()
         checkAutomatically()
         Timer.scheduledTimer(withTimeInterval: 3600, repeats: true) { [weak self] _ in
             self?.checkAutomatically()
         }
+    }
+
+    func applicationDidBecomeActive(_ notification: Notification) {
+        if state.widgetSettings { state.refreshLoginItemStatus() }
     }
 
     private func checkAutomatically() {
@@ -1119,6 +1231,16 @@ final class MeterApp: NSObject, NSApplicationDelegate {
         position()
     }
 
+    private func schedulePosition() {
+        guard !positionScheduled else { return }
+        positionScheduled = true
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.positionScheduled = false
+            self.position()
+        }
+    }
+
     private func position() {
         let screens = NSScreen.screens
         guard let screen = screens.first(where: { $0.meterDisplayID == state.displayID }) ?? screens.first else {
@@ -1132,7 +1254,7 @@ final class MeterApp: NSObject, NSApplicationDelegate {
             let overviewChrome: CGFloat = 80
             let estimatedContent = max(56, CGFloat(state.providers.count) * 145)
             let contentHeight = state.overviewContentHeight > 0 ? state.overviewContentHeight : estimatedContent
-            let height = state.arrangingProviders ? 430 : state.widgetSettings ? 354 : state.detail != nil ? 452 :
+            let height = state.arrangingProviders ? 430 : state.widgetSettings ? 410 : state.detail != nil ? 452 :
                 state.managing ? 390 : max(136, overviewChrome + contentHeight)
             size = CGSize(width: 340, height: height)
         } else if state.verticalPill {
@@ -1145,15 +1267,16 @@ final class MeterApp: NSObject, NSApplicationDelegate {
         let target = state.anchor.frame(size: size, in: screen.visibleFrame)
         let animate = panel.isVisible && positionedDisplayID == displayID &&
             !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        if animate && targetFrame == target { return }
         positionedDisplayID = displayID
-        guard panel.frame != target else { return }
+        targetFrame = target
         if animate {
             NSAnimationContext.runAnimationGroup { context in
-                context.duration = 0.24
-                context.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+                context.duration = state.expanded ? 0.34 : 0.29
+                context.timingFunction = CAMediaTimingFunction(controlPoints: 0.25, 0.75, 0.25, 1)
                 panel.animator().setFrame(target, display: true)
             }
-        } else {
+        } else if panel.frame != target {
             panel.setFrame(target, display: true)
         }
     }
