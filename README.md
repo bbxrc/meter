@@ -33,7 +33,7 @@ Use the gear in the expanded island to choose its monitor, screen position, or c
 
 - **Codex** and **Claude** refresh from the signed-in local CLIs at launch, every five minutes, and on demand. Claude can also receive updates from a Claude Code status line configured with `./scripts/connect-claude.sh`.
 - **Grok Bot** updates automatically from the signed-in desktop app’s local weekly quota cache. To get a new provider reading, open **Grok Bot → Settings → Usage**. Meter checks the cache every five seconds and when you click Refresh.
-- **Gemini Antigravity, Gemini, Grok, Cursor, and ChatGPT** appear in the provider list as unavailable for automatic connection. Grok Bot and Codex have their own entries.
+- **Gemini Antigravity, Gemini, Grok, and Cursor** read the local sign-in sources described below. **ChatGPT** awaits a separate verified quota source.
 
 The countdown uses the provider’s reset timestamp. The update label reports when the provider reading was captured. Meter keeps up to seven days of observed quota history locally. Stale readings are marked after 15 minutes for Claude and Codex and 30 minutes for Grok Bot. Provider details keep the last observed values and show recent use when readings in the same quota window span 15 to 60 minutes.
 
@@ -44,3 +44,15 @@ Meter needs a signed-in Claude Code installation on each Mac. A Claude Desktop c
 Meter discovers native, Homebrew, npm/NVM, VS Code, Cursor, and Claude Desktop CLI installations. It retries available copies and supplies their executable directories to the child process PATH so npm installations can locate Node. A custom `CLAUDE_CONFIG_DIR` must be available to Meter's process to select a nondefault Claude profile.
 
 Run the portability regression check with `swiftc Sources/Meter/Quota.swift tests/claude-usage.swift -o /tmp/meter-claude-check && /tmp/meter-claude-check`.
+
+### Additional automatic sources
+
+- **Antigravity** runs the installed `agy` 1.1.11 or later structured quota report with the current CLI account. Start `agy` and sign in on this Mac before using Meter.
+- **Gemini** reads Gemini CLI OAuth credentials from `~/.gemini/oauth_creds.json` and calls Google's Code Assist quota endpoint. Consumer accounts rejected by Google receive Antigravity migration guidance. This source measures Gemini CLI quotas.
+- **Cursor** reads its local app session database read-only and fetches Cursor's usage summary. Encrypted sessions use Cursor's existing Safe Storage Keychain item when Meter already has permission. Background checks suppress authentication UI. No session token is persisted by Meter.
+- **Grok** reads the official CLI's `~/.grok/auth.json` session and fetches its credit quota. Expired sessions require renewing the sign-in in Grok. Missing percentages remain unavailable.
+- **ChatGPT** still requires a verified account-quota source. Its card remains unavailable until such a source is implemented.
+
+Provider readers return setup errors through the provider cards and detail screens. Use `Meter.app/Contents/MacOS/Meter --check-provider gemini` (or `antigravity`, `cursor`, `grok`) for a diagnostic that prints only quota numbers or setup guidance.
+
+Meter checks for newly available local provider sign-ins during refresh and enables each newly discovered provider once. Providers you explicitly turn off stay off. Run `./scripts/check-providers.sh` to check all provider parsers, session decoding, subprocess handling, and discovery with isolated fixtures.

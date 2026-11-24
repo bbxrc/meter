@@ -42,6 +42,10 @@ struct Provider: Hashable, Codable, Identifiable {
         case .claude: return "Signed-in Claude Code"
         case .codex: return "Signed-in Codex"
         case .grokBot: return "Grok Bot desktop cache"
+        case .antigravity: return "Signed-in Antigravity CLI"
+        case .gemini: return "Signed-in Gemini CLI"
+        case .cursor: return "Signed-in Cursor app"
+        case .grok: return "Signed-in Grok CLI"
         default: return nil
         }
     }
@@ -120,6 +124,9 @@ final class MeterState: ObservableObject {
     @Published var snapshots: [Provider: QuotaSnapshot] = [:]
     @Published var refreshing = false
     @Published private(set) var claudeError: String?
+    @Published private(set) var antigravityError: String?
+    @Published private(set) var geminiError: String?
+    @Published private(set) var accountErrors: [Provider: String] = [:]
     @Published var managing = false
     @Published var widgetSettings = false
     @Published var arrangingProviders = false
@@ -180,6 +187,9 @@ final class MeterState: ObservableObject {
     }
 
     func toggle(_ provider: Provider) {
+        var seen = Set(MeterProfile.defaults.stringArray(forKey: "meter.detectedProviders") ?? [])
+        seen.insert(provider.id)
+        MeterProfile.defaults.set(Array(seen), forKey: "meter.detectedProviders")
         if providers.contains(provider) {
             providers.removeAll { $0 == provider }
             pillIDs.removeAll { $0 == provider.id }
@@ -216,6 +226,19 @@ final class MeterState: ObservableObject {
         return snapshots[provider] == nil || now.timeIntervalSince(snapshot.captured) >= maximumAge
     }
 
+    private func discoverProviders() {
+        let detected = ProviderDiscovery.availableIDs()
+        var seen = Set(MeterProfile.defaults.stringArray(forKey: "meter.detectedProviders") ?? [])
+        for id in ProviderDiscovery.newlyDetected(detected, seen: seen) {
+            if let provider = Provider.presets.first(where: { $0.id == id }), !providers.contains(provider) {
+                providers.append(provider)
+                if pillIDs.count < 4 { pillIDs.append(id) }
+            }
+            seen.insert(id)
+        }
+        MeterProfile.defaults.set(Array(seen), forKey: "meter.detectedProviders")
+    }
+
     func loadLocalSnapshots() {
         if providers.contains(.claude), let snapshot = QuotaSource.claudeSnapshot() {
             accept(snapshot, for: .claude)
@@ -230,6 +253,7 @@ final class MeterState: ObservableObject {
     }
 
     func refresh(_ only: Provider? = nil) {
+        discoverProviders()
         loadLocalSnapshots()
         guard !refreshing else { return }
         refreshing = true
@@ -241,6 +265,36 @@ final class MeterState: ObservableObject {
                 DispatchQueue.main.async {
                     self.claudeError = result.message
                     if let snapshot = result.snapshot { self.accept(snapshot, for: .claude) }
+                }
+            }
+        }
+        if providers.contains(.antigravity) && (only == nil || only == .antigravity) {
+            queue.async(group: group) {
+                let result = QuotaSource.antigravityUsage()
+                DispatchQueue.main.async {
+                    self.antigravityError = result.message
+                    if let snapshot = result.snapshot { self.accept(snapshot, for: .antigravity) }
+                }
+            }
+        }
+        if providers.contains(.gemini) && (only == nil || only == .gemini) {
+            queue.async(group: group) {
+                let result = QuotaSource.geminiUsage()
+                DispatchQueue.main.async {
+                    self.geminiError = result.message
+                    if let snapshot = result.snapshot { self.accept(snapshot, for: .gemini) }
+                }
+            }
+        }
+        let accounts: [(Provider, () -> QuotaSource.ClaudeResult)] = [
+            (.cursor, QuotaSource.cursorUsage), (.grok, QuotaSource.grokUsage)
+        ]
+        for (provider, read) in accounts where providers.contains(provider) && (only == nil || only == provider) {
+            queue.async(group: group) {
+                let result = read()
+                DispatchQueue.main.async {
+                    self.accountErrors[provider] = result.message
+                    if let snapshot = result.snapshot { self.accept(snapshot, for: provider) }
                 }
             }
         }
@@ -886,6 +940,9 @@ struct Island: View {
         if provider.automaticSource == nil { return "Automatic connection unavailable" }
         if state.refreshing { return "Checking usage…" }
         if provider == .claude, let error = state.claudeError { return error }
+        if provider == .antigravity, let error = state.antigravityError { return error }
+        if provider == .gemini, let error = state.geminiError { return error }
+        if let error = state.accountErrors[provider] { return error }
         return provider == .grokBot ? "Open Grok Bot → Settings → Usage" : "Check your \(provider.name) sign-in"
     }
 
@@ -902,8 +959,11 @@ struct Island: View {
                 detailSection("Rate limits") {
                     if let snapshot { liveCard(provider, snapshot: snapshot) }
                     else { Text(emptyStatus(provider)).foregroundStyle(theme.muted) }
-                    if provider == .claude, snapshot != nil, let error = state.claudeError {
-                        Text(error).foregroundStyle(theme.muted)
+                    if snapshot != nil {
+                        let error = provider == .claude ? state.claudeError :
+                            provider == .gemini ? state.geminiError :
+                            provider == .antigravity ? state.antigravityError : state.accountErrors[provider]
+                        if let error { Text(error).foregroundStyle(theme.muted) }
                     }
                     if provider == .grokBot {
                         Text("Updates when Grok Bot saves a fresh reading. Open Settings → Usage in Grok Bot to check it.")
@@ -1280,6 +1340,24 @@ final class MeterApp: NSObject, NSApplicationDelegate {
             panel.setFrame(target, display: true)
         }
     }
+}
+
+if CommandLine.arguments.dropFirst().first == "--check-provider", CommandLine.arguments.count == 3 {
+    let result: QuotaSource.ClaudeResult
+    switch CommandLine.arguments[2] {
+    case "gemini": result = QuotaSource.geminiUsage()
+    case "antigravity": result = QuotaSource.antigravityUsage()
+    case "cursor": result = QuotaSource.cursorUsage()
+    case "grok": result = QuotaSource.grokUsage()
+    default: print("Unknown provider"); exit(2)
+    }
+    if let snapshot = result.snapshot {
+        for window in snapshot.windows { print("\(window.title): \(window.percent)% used") }
+    } else {
+        print(result.message ?? "Provider unavailable")
+        exit(1)
+    }
+    exit(0)
 }
 
 if CommandLine.arguments.dropFirst().first == "--claude-status" {
