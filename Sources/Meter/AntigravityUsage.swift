@@ -39,7 +39,9 @@ extension QuotaSource {
                 let date = bucket.reset_time.flatMap { text -> Date? in
                     let formatter = ISO8601DateFormatter()
                     formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-                    return formatter.date(from: text) ?? ISO8601DateFormatter().date(from: text)
+                    guard let date = formatter.date(from: text) ?? ISO8601DateFormatter().date(from: text),
+                          date.timeIntervalSince1970 > 0 else { return nil }
+                    return date
                 }
                 let cadence = minutes == 10080 ? "Weekly" : minutes == 300 ? "5 hours" : bucket.name ?? "Quota"
                 return QuotaWindow(usedPercent: (1 - remaining) * 100, windowDurationMins: minutes,
