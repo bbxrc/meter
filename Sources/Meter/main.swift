@@ -1,6 +1,7 @@
 import AppKit
 import Charts
 import Combine
+import Network
 import QuartzCore
 import ServiceManagement
 import SwiftUI
@@ -75,6 +76,43 @@ private enum MeterProfile {
 }
 
 final class MeterState: ObservableObject {
+    private var pendingRefresh = false
+    private var automaticRefreshTimer: Timer?
+    private var lastAutomaticAttempt = Date.distantPast
+    private let connectivity = NWPathMonitor()
+    private var wakeObserver: NSObjectProtocol?
+
+    func startAutomaticRefresh() {
+        guard automaticRefreshTimer == nil, !MeterProfile.smokeTest else { return }
+        // Keep polling independent of whether SwiftUI is displaying the expanded island.
+        let timer = Timer(timeInterval: 30, repeats: true) { [weak self] _ in
+            self?.refreshAutomatically()
+        }
+        automaticRefreshTimer = timer
+        RunLoop.main.add(timer, forMode: .common)
+        wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification, object: nil, queue: .main
+        ) { [weak self] _ in self?.refreshAutomatically(force: true) }
+        connectivity.pathUpdateHandler = { [weak self] path in
+            guard path.status == .satisfied else { return }
+            DispatchQueue.main.async { self?.refreshAutomatically(force: true) }
+        }
+        connectivity.start(queue: DispatchQueue(label: "local.meter.connectivity"))
+        refreshAutomatically(force: true)
+    }
+
+    func refreshAutomatically(force: Bool = false) {
+        guard !MeterProfile.smokeTest, !refreshing else { return }
+        let stale = providers.contains { provider in
+            guard provider.automaticSource != nil else { return false }
+            guard let snapshot = snapshots[provider] else { return true }
+            return Date().timeIntervalSince(snapshot.captured) >= 300
+        }
+        // Retry missing/stale readings every minute; successful readings every five minutes.
+        let interval: TimeInterval = stale ? 60 : 300
+        guard Date().timeIntervalSince(lastAutomaticAttempt) >= (force ? 10 : interval) else { return }
+        refresh()
+    }
     private let loginConfiguredKey = "meter.loginItemConfigured"
     private let loginItem = SMAppService.mainApp
     let loginItemAvailable: Bool = {
@@ -255,7 +293,11 @@ final class MeterState: ObservableObject {
     func refresh(_ only: Provider? = nil) {
         discoverProviders()
         loadLocalSnapshots()
-        guard !refreshing else { return }
+        guard !refreshing else {
+            pendingRefresh = true
+            return
+        }
+        lastAutomaticAttempt = Date()
         refreshing = true
         let group = DispatchGroup()
         let queue = DispatchQueue.global(qos: .utility)
@@ -309,6 +351,10 @@ final class MeterState: ObservableObject {
         group.notify(queue: .main) {
             self.now = Date()
             self.refreshing = false
+            if self.pendingRefresh {
+                self.pendingRefresh = false
+                self.refresh()
+            }
         }
     }
 
@@ -379,7 +425,6 @@ struct Island: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private let localClock = Timer.publish(every: 5, tolerance: 1, on: .main, in: .common).autoconnect()
-    private let refreshClock = Timer.publish(every: 300, tolerance: 15, on: .main, in: .common).autoconnect()
 
     private var theme: DaylightTheme { DaylightTheme(date: state.now) }
     private let clock = Timer.publish(every: 15, tolerance: 2, on: .main, in: .common).autoconnect()
@@ -457,7 +502,6 @@ struct Island: View {
         }
         .padding(4)
         .onReceive(localClock) { _ in if !MeterProfile.smokeTest { state.loadLocalSnapshots() } }
-        .onReceive(refreshClock) { _ in if !MeterProfile.smokeTest { state.refresh() } }
         .onReceive(clock) { state.now = $0 }
         .onChange(of: state.expanded) { _ in resize() }
         .onChange(of: state.detail) { _ in resize() }
@@ -779,6 +823,7 @@ struct Island: View {
         Button {
             state.detail = provider
             state.alertPermissionDenied = false
+            state.refreshAutomatically(force: true)
         } label: {
             if let snapshot = state.lastReading(provider), !state.isStale(provider, snapshot: snapshot) {
                 liveCard(provider, snapshot: snapshot, navigable: true)
@@ -892,7 +937,7 @@ struct Island: View {
     private func quotaRow(_ provider: Provider, window: QuotaWindow, stale: Bool, showLastValue: Bool) -> some View {
         let expired = (window.reset ?? .distantFuture) <= state.now
         let remaining = 100 - window.percent
-        let status = expired ? "Awaiting refresh" : stale ? "Stale" : nil
+        let status = expired || stale ? (state.refreshing ? "Reconnecting…" : "Last reading · auto-retry") : nil
         let active = status == nil
         let tint = quotaTint(provider, remaining: remaining)
         return VStack(alignment: .leading, spacing: 5) {
@@ -1161,7 +1206,7 @@ final class MeterApp: NSObject, NSApplicationDelegate {
             return
         }
         state.configureLoginItem()
-        state.refresh()
+        state.startAutomaticRefresh()
         checkAutomatically()
         Timer.scheduledTimer(withTimeInterval: 3600, repeats: true) { [weak self] _ in
             self?.checkAutomatically()
@@ -1169,6 +1214,7 @@ final class MeterApp: NSObject, NSApplicationDelegate {
     }
 
     func applicationDidBecomeActive(_ notification: Notification) {
+        state.refreshAutomatically()
         if state.widgetSettings { state.refreshLoginItemStatus() }
     }
 

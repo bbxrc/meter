@@ -31,7 +31,8 @@ Use the gear in the expanded island to choose its monitor, screen position, or c
 
 ## Usage sources
 
-- **Codex** and **Claude** refresh from the signed-in local CLIs at launch, every five minutes, and on demand. Claude can also receive updates from a Claude Code status line configured with `./scripts/connect-claude.sh`.
+- **Codex** and **Claude** refresh from the signed-in local CLIs at launch, every five minutes, and on demand. Meter retries missing or old readings every minute, checks again after wake and network reconnection, and checks when you open a provider card. Background polling continues with the pill collapsed. Claude can also receive updates from a Claude Code status line configured with `./scripts/connect-claude.sh`.
+- Provider sign-in belongs to each Mac. Meter reuses Claude Code’s local sign-in; it does not copy credentials between installations or sign into an account without the user. Missing sign-in and incompatible CLI versions have specific recovery messages. Old readings remain labeled as old until a successful request returns measured data.
 - **Grok Bot** updates automatically from the signed-in desktop app’s local weekly quota cache. To get a new provider reading, open **Grok Bot → Settings → Usage**. Meter checks the cache every five seconds and when you click Refresh.
 - **Gemini Antigravity, Gemini, Grok, and Cursor** read the local sign-in sources described below. **ChatGPT** awaits a separate verified quota source.
 

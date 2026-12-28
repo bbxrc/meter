@@ -10,6 +10,9 @@ struct ClaudeUsageChecks {
             ".cursor/extensions/anthropic.claude-code-2.1.301/resources/native-binary/claude",
             ".nvm/versions/node/v22.0.0/bin/claude",
             ".npm-global/bin/claude",
+            ".claude/local/claude",
+            ".bun/bin/claude",
+            ".local/share/fnm/node-versions/v22.0.0/installation/bin/claude",
             "custom/bin/claude"
         ]
         for path in installations {
@@ -35,6 +38,20 @@ struct ClaudeUsageChecks {
         }
         precondition(QuotaSource.parseClaudeUsage("Please sign in", captured: captured) == nil)
         precondition(QuotaSource.parseClaudeUsage("Last 7d · 30 requests", captured: captured) == nil)
+        let failing = home.appendingPathComponent("failing-claude")
+        let working = home.appendingPathComponent("working-claude")
+        try Data("#!/bin/sh\necho 'Not logged in: secret-account-url' >&2\nexit 1\n".utf8).write(to: failing)
+        try Data("#!/bin/sh\necho 'Current session: 17% used'\necho 'Current week (all models): 42% used'\n".utf8).write(to: working)
+        for file in [failing, working] {
+            try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: file.path)
+        }
+        let disconnected = QuotaSource.claudeUsage(executables: [failing])
+        precondition(disconnected.snapshot == nil)
+        precondition(disconnected.message?.contains("reconnect automatically") == true)
+        precondition(disconnected.message?.contains("secret-account-url") == false)
+        let recovered = QuotaSource.claudeUsage(executables: [failing, working])
+        precondition(recovered.message == nil)
+        precondition(recovered.snapshot?.windows.map(\.percent) == [17, 42])
         print("Claude install discovery and usage parsing passed.")
     }
 }

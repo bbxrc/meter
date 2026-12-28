@@ -78,6 +78,8 @@ enum QuotaSource {
                                   environment: [String: String] = ProcessInfo.processInfo.environment) -> [URL] {
         let files = FileManager.default
         var paths = [home.appendingPathComponent(".local/bin/claude"),
+                     home.appendingPathComponent(".claude/local/claude"),
+                     home.appendingPathComponent(".bun/bin/claude"),
                      URL(fileURLWithPath: "/opt/homebrew/bin/claude"),
                      URL(fileURLWithPath: "/usr/local/bin/claude")]
         for path in (environment["PATH"] ?? "").split(separator: ":") where path.hasPrefix("/") {
@@ -88,6 +90,7 @@ enum QuotaSource {
             (".vscode/extensions", "/resources/native-binary/claude"),
             (".cursor/extensions", "/resources/native-binary/claude"),
             (".nvm/versions/node", "/bin/claude"),
+            (".local/share/fnm/node-versions", "/installation/bin/claude"),
             (".npm-global", "/bin/claude"),
             (".volta/bin", "/claude")
         ]
@@ -114,8 +117,8 @@ enum QuotaSource {
         claudeUsage().snapshot
     }
 
-    static func claudeUsage() -> ClaudeResult {
-        let candidates = claudeExecutables()
+    static func claudeUsage(executables: [URL]? = nil) -> ClaudeResult {
+        let candidates = executables ?? claudeExecutables()
         guard !candidates.isEmpty else {
             return ClaudeResult(snapshot: nil, message: "Install Claude Code, then sign in on this Mac. Claude chat alone does not provide Meter with a usage reader.")
         }
@@ -125,6 +128,7 @@ enum QuotaSource {
         environment["PATH"] = (directories + [environment["PATH"] ?? ""]).joined(separator: ":")
         // Each CLI authenticates through its own supported sign-in.
         let deadline = Date().addingTimeInterval(45)
+        var failure = "Claude Code did not return readable subscription quotas. Meter will retry automatically. Check that Claude Code is up to date and signed in to a Claude subscription on this Mac."
         for executable in candidates.prefix(4) {
             let remaining = deadline.timeIntervalSinceNow
             guard remaining > 0 else { break }
@@ -136,9 +140,10 @@ enum QuotaSource {
                                  #"{"remoteControlAtStartup":false,"disableAllHooks":true}"#,
                                  "--tools", "", "--no-session-persistence", "-p", "/usage"]
             process.standardInput = FileHandle.nullDevice
-            process.standardError = FileHandle.nullDevice
             let output = Pipe()
             process.standardOutput = output
+            // Drain both streams together so a CLI error cannot block on a full stderr pipe.
+            process.standardError = output
             guard (try? process.run()) != nil else { continue }
             let timeout = DispatchWorkItem {
                 if process.isRunning { process.terminate() }
@@ -150,11 +155,22 @@ enum QuotaSource {
             let data = output.fileHandleForReading.readDataToEndOfFile()
             timeout.cancel()
             process.waitUntilExit()
-            guard process.terminationStatus == 0, let report = String(data: data, encoding: .utf8),
-                  let snapshot = parseClaudeUsage(report, captured: Date()) else { continue }
-            return ClaudeResult(snapshot: snapshot, message: nil)
+            let report = String(data: data, encoding: .utf8) ?? ""
+            if process.terminationStatus == 0,
+               let snapshot = parseClaudeUsage(report, captured: Date()) {
+                return ClaudeResult(snapshot: snapshot, message: nil)
+            }
+            // Never display raw CLI output: it can contain account details or sign-in URLs.
+            let status = report.lowercased()
+            if ["not logged in", "please log in", "please sign in", "authentication required", "run /login"].contains(where: status.contains) {
+                failure = "Claude Code needs sign-in on this Mac. Sign in once in Claude Code; Meter will reconnect automatically."
+            } else if status.contains("unknown option") || status.contains("unknown command") {
+                failure = "This Claude Code version cannot provide background usage. Update Claude Code on this Mac; Meter will reconnect automatically."
+            } else if process.terminationReason == .uncaughtSignal {
+                failure = "Claude Code’s usage request timed out or stopped. Meter will retry automatically, including after network reconnection."
+            }
         }
-        return ClaudeResult(snapshot: nil, message: "Claude Code could not return subscription usage. Open Claude Code on this Mac, sign in, and run /usage. Meter needs a Claude subscription with available quota data. Then refresh Meter.")
+        return ClaudeResult(snapshot: nil, message: failure)
     }
 
     static func parseClaudeUsage(_ report: String, captured: Date) -> QuotaSnapshot? {
