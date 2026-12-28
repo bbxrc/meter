@@ -19,6 +19,12 @@ enum CloudUpdates {
     }
 
     static func check(current: String = installedVersion) throws -> MeterRelease? {
+        let url = URL(string: "https://api.github.com/repos/\(repo)/releases/latest")!
+        let data = try fetch(url, maximumBytes: 2 * 1024 * 1024)
+        return try selectRelease(data, current: current)
+    }
+
+    static func selectRelease(_ data: Data, current: String) throws -> MeterRelease? {
         struct Release: Decodable {
             struct Asset: Decodable {
                 let name: String
@@ -27,7 +33,6 @@ enum CloudUpdates {
             let tag_name: String
             let assets: [Asset]
         }
-        let data = try runGitHub(["api", "--hostname", "github.com", "repos/\(repo)/releases/latest"])
         let release = try JSONDecoder().decode(Release.self, from: data)
         let tag = release.tag_name
         let version = String(tag.dropFirst())
@@ -63,9 +68,13 @@ enum CloudUpdates {
         var preserveRecoveryCopy = false
         defer { if !preserveRecoveryCopy { try? files.removeItem(at: stage) } }
 
-        _ = try runGitHub(["release", "download", "v\(release.version)", "--repo", "github.com/\(repo)",
-                           "--pattern", release.asset, "--dir", stage.path])
         let image = stage.appendingPathComponent(release.asset)
+        guard release.version.range(of: #"^[0-9]+\.[0-9]+\.[0-9]+$"#, options: .regularExpression) != nil,
+              ["Meter-\(release.version)-arm64.dmg", "Meter-\(release.version)-universal.dmg"].contains(release.asset),
+              let download = URL(string: "https://github.com/\(repo)/releases/download/v\(release.version)/\(release.asset)") else {
+            throw UpdateError("The installer address is invalid.")
+        }
+        try fetch(download, maximumBytes: 128 * 1024 * 1024).write(to: image, options: .atomic)
         let checksum = try SHA256.hash(data: Data(contentsOf: image, options: .mappedIfSafe))
             .map { String(format: "%02x", $0) }.joined()
         guard "sha256:" + checksum == release.digest else {
@@ -125,19 +134,89 @@ enum CloudUpdates {
         }
     }
 
-    private static func runGitHub(_ arguments: [String]) throws -> Data {
-        let home = FileManager.default.homeDirectoryForCurrentUser.path
-        let paths = ["/opt/homebrew/bin/gh", "/usr/local/bin/gh", home + "/.local/bin/gh"]
-        guard let gh = paths.first(where: FileManager.default.isExecutableFile(atPath:)) else {
-            throw UpdateError("Install GitHub CLI (gh) and sign in with access to bbxrc/meter.")
+    static func trustedUpdateURL(_ url: URL) -> Bool {
+        let hosts: Set<String> = ["api.github.com", "github.com", "release-assets.githubusercontent.com",
+                                  "objects.githubusercontent.com", "github-releases.githubusercontent.com"]
+        return url.scheme == "https" && url.user == nil && url.password == nil &&
+            (url.port == nil || url.port == 443) && hosts.contains(url.host?.lowercased() ?? "")
+    }
+
+    private static func fetch(_ url: URL, maximumBytes: Int) throws -> Data {
+        guard trustedUpdateURL(url) else { throw UpdateError("The update address is not trusted.") }
+        let receiver = DownloadReceiver(maximumBytes: maximumBytes)
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.httpCookieStorage = nil
+        configuration.urlCredentialStorage = nil
+        configuration.urlCache = nil
+        configuration.timeoutIntervalForRequest = 30
+        configuration.timeoutIntervalForResource = 120
+        let session = URLSession(configuration: configuration, delegate: receiver, delegateQueue: nil)
+        defer { session.invalidateAndCancel() }
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData)
+        request.setValue("Meter/\(installedVersion)", forHTTPHeaderField: "User-Agent")
+        if url.host == "api.github.com" {
+            request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
+            request.setValue("2026-03-10", forHTTPHeaderField: "X-GitHub-Api-Version")
         }
-        var environment = ProcessInfo.processInfo.environment
-        environment["GH_PROMPT_DISABLED"] = "1"
-        environment["GH_HOST"] = "github.com"
-        do {
-            return try run(gh, arguments, environment: environment, timeout: 60)
-        } catch {
-            throw UpdateError("Could not reach Meter’s private release. Check your connection and GitHub CLI sign-in.")
+        session.dataTask(with: request).resume()
+        guard receiver.finished.wait(timeout: .now() + 125) == .success else {
+            throw UpdateError("The update download timed out. Check your connection and try again.")
+        }
+        if let error = receiver.failure { throw error }
+        return receiver.data
+    }
+
+    private final class DownloadReceiver: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+        let finished = DispatchSemaphore(value: 0)
+        let maximumBytes: Int
+        // URLSession calls these delegates serially; the semaphore publishes their result.
+        var data = Data()
+        var failure: Error?
+        init(maximumBytes: Int) { self.maximumBytes = maximumBytes }
+
+        func urlSession(_ session: URLSession, task: URLSessionTask,
+                        willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest,
+                        completionHandler: @escaping (URLRequest?) -> Void) {
+            guard let url = request.url, CloudUpdates.trustedUpdateURL(url) else {
+                failure = UpdateError("GitHub redirected the update to an untrusted address.")
+                completionHandler(nil)
+                return
+            }
+            completionHandler(request)
+        }
+
+        func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
+                        completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
+            guard let response = response as? HTTPURLResponse, response.statusCode == 200 else {
+                let code = (response as? HTTPURLResponse)?.statusCode
+                failure = UpdateError(code == 403 || code == 429
+                    ? "GitHub temporarily limited update requests. Try again later."
+                    : "Could not download Meter’s public update. Check your connection and try again.")
+                completionHandler(.cancel)
+                return
+            }
+            guard response.expectedContentLength <= Int64(maximumBytes) else {
+                failure = UpdateError("The update response exceeded the download limit.")
+                completionHandler(.cancel)
+                return
+            }
+            completionHandler(.allow)
+        }
+
+        func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive chunk: Data) {
+            guard chunk.count <= maximumBytes - data.count else {
+                failure = UpdateError("The update response exceeded the download limit.")
+                dataTask.cancel()
+                return
+            }
+            data.append(chunk)
+        }
+
+        func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+            if failure == nil, error != nil {
+                failure = UpdateError("Could not reach GitHub for Meter’s update. Check your connection and try again.")
+            }
+            finished.signal()
         }
     }
 

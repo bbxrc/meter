@@ -6,13 +6,15 @@ A native macOS usage island for AI quota tracking. The compact pill shows the lo
 
 Download the latest Apple Silicon DMG from [GitHub Releases](https://github.com/bbxrc/meter/releases/latest). Open it, drag **Meter** into **Applications**, and open Meter there. Meter requires macOS 13 or later and appears as a gauge in the menu bar. Meter registers to open at login when you first launch it from Applications. Change this in **Widget settings → Launch at Login**.
 
-The Apple Silicon release is signed with Developer ID and notarized by Apple. Install version 0.2.2 from the DMG once if you are upgrading from an earlier release. The older updater only looks for universal installers.
+The Apple Silicon release is signed with Developer ID and notarized by Apple. Install version 0.2.6 or newer from the DMG once to enable updates without GitHub CLI.
 
 ## Updates
 
-Meter checks its private GitHub release channel at most once per day. Use **Check for Updates** in the menu bar or Widget settings to check immediately. An available update can be installed with **Install and Restart**.
+Meter checks its public GitHub release channel at most once per day. Use **Check for Updates** in the menu bar or Widget settings to check immediately. An available update can be installed with **Install and Restart**.
 
-Update checks require [GitHub CLI](https://cli.github.com/) signed in to GitHub with read access to `bbxrc/meter`. Meter uses that existing login and verifies the installer against GitHub’s SHA-256 digest. It also checks the downloaded app’s version, BOPO Creative Studio Developer ID signature, and Gatekeeper result. Install Meter in a writable Applications folder.
+Starting with 0.2.6, Meter checks and downloads updates directly over HTTPS. No GitHub account, GitHub CLI, or extra installation is required. Meter verifies the installer against GitHub’s SHA-256 digest and checks the downloaded app’s version, BOPO Creative Studio Developer ID signature, and Gatekeeper result. Downloads allow only GitHub’s HTTPS release hosts and have size and time limits. Install Meter in a writable Applications folder.
+
+If an older Meter version cannot update because GitHub CLI is missing, install the 0.2.6 or newer DMG once. All subsequent updates work directly in Meter. Test the updater with `bash scripts/check-updates.sh`; add `--live` to check and install the latest public release into a temporary copy without changing `/Applications/Meter.app`.
 
 ## Build and open
 
